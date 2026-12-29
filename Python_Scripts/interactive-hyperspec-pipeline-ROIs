@@ -1,0 +1,3303 @@
+#!/usr/bin/env python3
+"""
+HyperSpec Processing Pipeline - Camera-Specific Module
+Processes hyperspectral data through the complete pipeline with camera-specific calibrated wavelengths:
+1. Spatial/Spectral Reduction
+2. Pixel Extraction 
+3. Derivative Analysis (with proper wavelength handling)
+4. Summary Generation
+
+Research Mode Features:
+- ROI (Region of Interest) splitting: Automatically splits reduced pixel data into configurable
+  number of spatial regions (4-20 ROIs) using K-means clustering
+- ROI boundary visualization: Creates true color RGB overlay showing ROI boundaries
+- Individual ROI spectral extraction: Saves separate CSV files for each ROI
+- ROI statistics and analysis: Provides pixel counts and statistical summaries per ROI
+"""
+
+import numpy as np
+import spectral
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import os
+import glob
+import argparse
+import sys
+import time
+import h5py
+import pickle
+from pathlib import Path
+from tqdm import tqdm
+from joblib import Parallel, delayed
+import openpyxl
+from openpyxl.utils.dataframe import dataframe_to_rows
+import re
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import threading
+import psutil
+try:
+    from sklearn.cluster import KMeans
+    SKLEARN_AVAILABLE = True
+except ImportError:
+    print("Warning: scikit-learn not available, ROI clustering will use grid-based method")
+    KMeans = None
+    SKLEARN_AVAILABLE = False
+
+try:
+    from scipy.spatial.distance import cdist
+    SCIPY_AVAILABLE = True
+except ImportError:
+    print("Warning: scipy not available, some ROI features may be limited")
+    cdist = None
+    SCIPY_AVAILABLE = False
+
+try:
+    import cv2
+    CV2_AVAILABLE = True
+except ImportError:
+    print("Warning: OpenCV not available, ROI visualization will use basic matplotlib")
+    cv2 = None
+    CV2_AVAILABLE = False
+
+# Camera wavelength definitions (from actual sensor calibrations)
+CAMERA_WAVELENGTHS = {
+    'pika_l': [
+        383.2, 385.2, 387.22, 389.24, 391.24, 393.26, 395.28, 397.3, 399.32, 401.34,
+        403.36, 405.38, 407.4, 409.42, 411.44, 413.46, 415.48, 417.52, 419.54, 421.56,
+        423.6, 425.62, 427.65, 429.68, 431.71, 433.74, 435.78, 437.81, 439.84, 441.88,
+        443.92, 445.95, 447.99, 450.03, 452.07, 454.11, 456.15, 458.19, 460.23, 462.27,
+        464.32, 466.36, 468.41, 470.46, 472.5, 474.55, 476.6, 478.64, 480.7, 482.75,
+        484.8, 486.86, 488.9, 490.96, 493.02, 495.08, 497.13, 499.18, 501.24, 503.3,
+        505.36, 507.42, 509.48, 511.55, 513.62, 515.67, 517.74, 519.81, 521.88, 523.94,
+        526.01, 528.08, 530.15, 532.22, 534.29, 536.36, 538.43, 540.51, 542.58, 544.66,
+        546.74, 548.81, 550.89, 552.97, 555.05, 557.13, 559.21, 561.29, 563.38, 565.46,
+        567.54, 569.63, 571.72, 573.8, 575.89, 577.98, 580.07, 582.16, 584.24, 586.34,
+        588.43, 590.52, 592.62, 594.72, 596.81, 598.9, 601.0, 603.1, 605.19, 607.3,
+        609.4, 611.5, 613.6, 615.7, 617.81, 619.92, 622.02, 624.12, 626.24, 628.34,
+        630.45, 632.56, 634.67, 636.78, 638.89, 641.0, 643.12, 645.23, 647.35, 649.46,
+        651.58, 653.7, 655.82, 657.93, 660.05, 662.18, 664.3, 666.42, 668.54, 670.66,
+        672.79, 674.92, 677.04, 679.17, 681.3, 683.42, 685.56, 687.68, 689.82, 691.95,
+        694.08, 696.21, 698.35, 700.48, 702.62, 704.76, 706.9, 709.04, 711.18, 713.32,
+        715.46, 717.6, 719.74, 721.88, 724.02, 726.18, 728.32, 730.46, 732.62, 734.76,
+        736.91, 739.06, 741.21, 743.36, 745.52, 747.67, 749.82, 751.98, 754.13, 756.29,
+        758.44, 760.6, 762.76, 764.92, 767.08, 769.24, 771.4, 773.57, 775.73, 777.9,
+        780.06, 782.22, 784.4, 786.56, 788.73, 790.9, 793.07, 795.24, 797.41, 799.58,
+        801.76, 803.93, 806.1, 808.29, 810.46, 812.64, 814.82, 817.0, 819.18, 821.36,
+        823.54, 825.71, 827.9, 830.08, 832.26, 834.46, 836.64, 838.82, 841.02, 843.2,
+        845.4, 847.58, 849.78, 851.96, 854.16, 856.35, 858.55, 860.74, 862.94, 865.14,
+        867.33, 869.53, 871.73, 873.93, 876.13, 878.33, 880.53, 882.74, 884.94, 887.15,
+        889.35, 891.56, 893.77, 895.97, 898.18, 900.39, 902.6, 904.82, 907.03, 909.24,
+        911.46, 913.66, 915.88, 918.1, 920.32, 922.54, 924.76, 926.97, 929.2, 931.42,
+        933.64, 935.86, 938.08, 940.3, 942.53, 944.76, 946.98, 949.21, 951.44, 953.67,
+        955.9, 958.13, 960.36, 962.59, 964.82, 967.06, 969.3, 971.53, 973.77, 976.0,
+        978.24, 980.48, 982.72, 984.96, 987.2, 989.44, 991.69, 993.93, 996.18, 998.42,
+        1000.66, 1002.91, 1005.16, 1007.41, 1009.66, 1011.91, 1014.16, 1016.41, 1018.66, 1020.92
+    ],
+    'pika_xc': [
+        380.4966, 383.2131, 385.9296, 388.6461, 391.3626, 394.0791, 396.7956, 399.5121, 402.2286, 404.9451,
+        407.6616, 410.3781, 413.0946, 415.8111, 418.5276, 421.2441, 423.9606, 426.6771, 429.3936, 432.1101,
+        434.8266, 437.5431, 440.2596, 442.9761, 445.6926, 448.4091, 451.1256, 453.8421, 456.5586, 459.2751,
+        461.9916, 464.7081, 467.4246, 470.1411, 472.8576, 475.5741, 478.2906, 481.0071, 483.7236, 486.4401,
+        489.1566, 491.8731, 494.5896, 497.3061, 500.0226, 502.7391, 505.4556, 508.1721, 510.8886, 513.6051,
+        516.3216, 519.0381, 521.7546, 524.4711, 527.1876, 529.9041, 532.6206, 535.3371, 538.0536, 540.7701,
+        543.4866, 546.2031, 548.9196, 551.6361, 554.3526, 557.0691, 559.7856, 562.5021, 565.2186, 567.9351,
+        570.6516, 573.3681, 576.0846, 578.8011, 581.5176, 584.2341, 586.9506, 589.6671, 592.3836, 595.1001,
+        597.8166, 600.5331, 603.2496, 605.9661, 608.6826, 611.3991, 614.1156, 616.8321, 619.5486, 622.2651,
+        624.9816, 627.6981, 630.4146, 633.1311, 635.8476, 638.5641, 641.2806, 643.9971, 646.7136, 649.4301,
+        652.1466, 654.8631, 657.5796, 660.2961, 663.0126, 665.7291, 668.4456, 671.1621, 673.8786, 676.5951,
+        679.3116, 682.0281, 684.7446, 687.4611, 690.1776, 692.8941, 695.6106, 698.3271, 701.0436, 703.7601,
+        706.4766, 709.1931, 711.9096, 714.6261, 717.3426, 720.0591, 722.7756, 725.4921, 728.2086, 730.9251,
+        733.6416, 736.3581, 739.0746, 741.7911, 744.5076, 747.2241, 749.9406, 752.6571, 755.3736, 758.0901,
+        760.8066, 763.5231, 766.2396, 768.9561, 771.6726, 774.3891, 777.1056, 779.8221, 782.5386, 785.2551,
+        787.9716, 790.6881, 793.4046, 796.1211, 798.8376, 801.5541, 804.2706, 806.9871, 809.7036, 812.4201,
+        815.1366, 817.8531, 820.5696, 823.2861, 826.0026, 828.7191, 831.4356, 834.1521, 836.8686, 839.5851,
+        842.3016, 845.0181, 847.7346, 850.4511, 853.1676, 855.8841, 858.6006, 861.3171, 864.0336, 866.7501,
+        869.4666, 872.1831, 874.8996, 877.6161, 880.3326, 883.0491, 885.7656, 888.4821, 891.1986, 893.9151,
+        896.6316, 899.3481, 902.0646, 904.7811, 907.4976, 910.2141, 912.9306, 915.6471, 918.3636, 921.0801,
+        923.7966, 926.5131, 929.2296, 931.9461, 934.6626, 937.3791, 940.0956, 942.8121, 945.5286, 948.2451,
+        950.9616, 953.6781, 956.3946, 959.1111, 961.8276, 964.5441, 967.2606, 969.9771, 972.6936, 975.4101,
+        978.1266, 980.8431, 983.5596, 986.2761, 988.9926, 991.7091, 994.4256, 997.1421, 999.8586, 1002.5751,
+        1005.2916, 1008.0081, 1010.7246, 1013.4411, 1016.1576, 1018.8741, 1021.5906, 1024.3071, 1027.0236, 1029.7401
+    ]
+}
+
+# Camera-specific base directories
+def get_camera_base_dirs(camera_type):
+    """Get base directories for specific camera"""
+    camera_tag = f"-{camera_type.split('_')[1].upper()}"  # -L or -XC
+    return {
+        'reduced': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\REDUCED-FILES"),
+        'extracted': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\EXTRACTED-PIXELS"),
+        'processed': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\PROCESSED-PIXELS"),
+        'summaries': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\SUMMARIES"),
+        # ROI-specific directories
+        'roi_extracted': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\ROI-EXTRACTED-PIXELS"),
+        'roi_processed': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\ROI-PROCESSED-PIXELS"),
+        'roi_summaries': Path(rf"E:\HyperSPEC-LabMethod\HYPERSPEC-IMAGE-PROCESSING{camera_tag}\ROI-SUMMARIES")
+    }
+
+class HyperSpecPipeline:
+    """Camera-specific HyperSpec Processing Pipeline"""
+    
+    def __init__(self):
+        # Camera selection first
+        self.camera_type = None
+        self.camera_wavelengths = None
+        self.BASE_DIRS = None
+        
+        self.config = {
+            'force_reprocess': False,
+            'use_parallel': True,
+            'max_workers': max(1, multiprocessing.cpu_count() // 2),
+            'csv_chunksize': 20000,
+            'skip_figures': False,
+            'research_mode': False,
+            'enable_roi_splitting': False,
+            'num_rois': 10,
+        }
+        self.start_step = 3
+        self._file_lock = threading.Lock()
+
+    def select_camera(self):
+        """Select camera type and set up directories"""
+        print("\n" + "="*60)
+        print("CAMERA SELECTION")
+        print("="*60)
+        print(f"1. Resonon Pika L ({CAMERA_WAVELENGTHS['pika_l'][0]}-{CAMERA_WAVELENGTHS['pika_l'][-1]}nm, {len(CAMERA_WAVELENGTHS['pika_l'])} bands)")
+        print(f"2. Resonon Pika XC ({CAMERA_WAVELENGTHS['pika_xc'][0]}-{CAMERA_WAVELENGTHS['pika_xc'][-1]}nm, {len(CAMERA_WAVELENGTHS['pika_xc'])} bands)")
+        
+        while True:
+            choice = input("\nSelect camera (1-2): ").strip()
+            if choice == '1':
+                self.camera_type = 'pika_l'
+                self.camera_wavelengths = CAMERA_WAVELENGTHS['pika_l']
+                break
+            elif choice == '2':
+                self.camera_type = 'pika_xc'
+                self.camera_wavelengths = CAMERA_WAVELENGTHS['pika_xc']
+                break
+            else:
+                print("❌ Please enter 1 or 2")
+        
+        # Set up camera-specific directories
+        self.BASE_DIRS = get_camera_base_dirs(self.camera_type)
+        self.setup_directories()
+        
+        print(f"✅ Selected: Resonon Pika {self.camera_type.split('_')[1].upper()}")
+        print(f"   Wavelengths: {len(self.camera_wavelengths)} bands ({self.camera_wavelengths[0]}-{self.camera_wavelengths[-1]}nm)")
+        print(f"   Data directory: {self.BASE_DIRS['processed'].parent}")
+
+    def setup_directories(self):
+        """Create all required directories"""
+        for dir_path in self.BASE_DIRS.values():
+            dir_path.mkdir(parents=True, exist_ok=True)
+
+    def get_buffer_wavelength_indices(self, target_range=(400, 800), buffer_bands=2):
+        """Get wavelength indices with buffer bands OUTSIDE the target range for proper derivative coverage"""
+        wavelengths_array = np.array(self.camera_wavelengths)
+        
+        # Find closest indices to target range
+        target_start_idx = np.argmin(np.abs(wavelengths_array - target_range[0]))
+        target_end_idx = np.argmin(np.abs(wavelengths_array - target_range[1]))
+        
+        # Add buffer bands
+        buffer_start = max(0, target_start_idx - buffer_bands)  # Go LOWER in wavelength
+        buffer_end = min(len(wavelengths_array) - 1, target_end_idx + buffer_bands)  # Go HIGHER in wavelength
+        
+        print(f"🔍 Buffer band calculation:")
+        print(f"   Target range: {target_range[0]}-{target_range[1]}nm")
+        print(f"   Target indices: {target_start_idx}-{target_end_idx}")
+        print(f"   Target wavelengths: {wavelengths_array[target_start_idx]:.1f}-{wavelengths_array[target_end_idx]:.1f}nm")
+        print(f"   Buffer indices: {buffer_start}-{buffer_end}")
+        print(f"   Buffer wavelengths: {wavelengths_array[buffer_start]:.1f}-{wavelengths_array[buffer_end]:.1f}nm")
+        print(f"   Buffer bands added: {target_start_idx - buffer_start} before, {buffer_end - target_end_idx} after")
+        
+        return {
+            'buffer_start': buffer_start,
+            'buffer_end': buffer_end,
+            'target_start': target_start_idx,
+            'target_end': target_end_idx,
+            'buffer_wavelengths': wavelengths_array[buffer_start:buffer_end+1],
+            'target_wavelengths': wavelengths_array[target_start_idx:target_end_idx+1]
+        }
+
+    def get_wavelength_ranges_for_processing(self):
+        """Define wavelength ranges for each processing level with progressive buffer removal"""
+        buffer_info = self.get_buffer_wavelength_indices(buffer_bands=2)  # 2 buffer bands
+        
+        # Raw: full buffer range (e.g., 395-805nm)
+        raw_wavelengths = buffer_info['buffer_wavelengths']
+        
+        # Smoothed: remove 1 band from each end (e.g., 397-803nm)
+        smoothed_start = buffer_info['buffer_start'] + 1
+        smoothed_end = buffer_info['buffer_end'] - 1
+        smoothed_wavelengths = np.array(self.camera_wavelengths)[smoothed_start:smoothed_end+1]
+        
+        # Normalized: same as smoothed (e.g., 397-803nm)
+        normalized_wavelengths = smoothed_wavelengths
+        
+        # 1st derivative: remove another band from each end (e.g., 399-801nm)
+        der1_start = smoothed_start + 1
+        der1_end = smoothed_end - 1
+        der1_base_wavelengths = np.array(self.camera_wavelengths)[der1_start:der1_end+1]
+        
+        # Calculate mid-points for 1st derivative
+        der1_wavelengths = []
+        for i in range(len(der1_base_wavelengths) - 1):
+            mid_point = (der1_base_wavelengths[i] + der1_base_wavelengths[i + 1]) / 2
+            der1_wavelengths.append(mid_point)
+        der1_wavelengths = np.array(der1_wavelengths)
+        
+        # 2nd derivative: remove final buffer band from each end (e.g., 401-799nm ≈ 400-800nm)
+        der2_start = der1_start + 1
+        der2_end = der1_end - 1
+        der2_base_wavelengths = np.array(self.camera_wavelengths)[der2_start:der2_end+1]
+        
+        # Calculate mid-points for 2nd derivative
+        der2_wavelengths = []
+        for i in range(len(der2_base_wavelengths) - 1):
+            mid_point = (der2_base_wavelengths[i] + der2_base_wavelengths[i + 1]) / 2
+            der2_wavelengths.append(mid_point)
+        der2_wavelengths = np.array(der2_wavelengths)
+        
+        return {
+            'raw': raw_wavelengths,                    # 395-805nm (191 bands)
+            'smoothed': smoothed_wavelengths,          # 397-803nm (189 bands)
+            'normalized': normalized_wavelengths,      # 397-803nm (189 bands)
+            'der1': der1_wavelengths,                 # ~398-802nm (188 mid-points)
+            'der2': der2_wavelengths                  # ~400-800nm (187 mid-points)
+        }
+
+    def interactive_menu_by_stage(self):
+        """Simplified interactive menu - removed unnecessary parameters"""
+        
+        if not self.camera_type:
+            self.select_camera()
+        
+        # Manual step selection FIRST
+        print("\n" + "="*60)
+        print("PIPELINE STEP SELECTION")
+        print("="*60)
+        print("Available steps:")
+        print("  1. Spatial/Spectral Reduction (from raw .hdr files)")
+        print("  2. Pixel Extraction (from reduced .bil files)")
+        print("  3. Spectral Processing (from extracted CSV files)")
+        print("  4. Summary Generation (from processed files)")
+        
+        while True:
+            user_choice = input("\nWhich step do you want to start from (1-4): ").strip()
+            try:
+                chosen_step = int(user_choice)
+                if chosen_step in [1, 2, 3, 4]:
+                    self.start_step = chosen_step
+                    break
+                else:
+                    print("❌ Please choose between 1 and 4")
+            except ValueError:
+                print("❌ Please enter a valid number")
+        
+        print(f"\n🎯 Starting from Step {self.start_step}")
+        
+        print("\n" + "="*60)
+        print(f"PIPELINE CONFIGURATION - {self.camera_type.upper()}")
+        print("="*60)
+        
+        # Only ask for what's actually needed
+        
+        # Stage 1: Input directory (only if starting from step 1)
+        if self.start_step <= 1:
+            print("\n🔧 SPATIAL/SPECTRAL REDUCTION")
+            print("-" * 40)
+            
+            # Input directory (only needed for Stage 1)
+            while True:
+                input_dir = input("Input directory path (raw .hdr files): ").strip().strip('"')
+                if os.path.isdir(input_dir):
+                    self.config['input_dir'] = Path(input_dir)
+                    break
+                else:
+                    print(f"❌ Directory not found: {input_dir}")
+            
+            # Spectral filtering - auto-enabled for 400-800nm
+            print("🔍 Spectral filtering: 400-800nm with buffer bands (automatic)")
+            self.config['spectral_filter'] = True
+            
+            # Optional boundary visualization
+            boundary_input = input("🖼️ Generate boundary images? (y/n) [n]: ").strip().lower()
+            self.config['show_boundaries'] = boundary_input in ['y', 'yes']
+        
+        # Research Mode Settings - simplified
+        print("\n🔧 RESEARCH MODE")
+        print("-" * 40)
+        
+        research_input = input("Enable ROI splitting? (y/n) [n]: ").strip().lower()
+        self.config['research_mode'] = research_input in ['y', 'yes']
+        self.config['enable_roi_splitting'] = research_input in ['y', 'yes']
+        
+        if self.config['research_mode']:
+            while True:
+                try:
+                    num_rois = input("   Number of ROIs (4-20) [10]: ").strip()
+                    if not num_rois:
+                        self.config['num_rois'] = 10
+                        break
+                    num_rois = int(num_rois)
+                    if 4 <= num_rois <= 20:
+                        self.config['num_rois'] = num_rois
+                        break
+                    else:
+                        print("   Please enter a number between 4 and 20")
+                except ValueError:
+                    print("   Please enter a valid number")
+        
+        # Performance Settings - simplified
+        print("\n🔧 PERFORMANCE")
+        print("-" * 40)
+        
+        reprocess_input = input("Reprocess existing files? (y/n) [n]: ").strip().lower()
+        self.config['force_reprocess'] = reprocess_input in ['y', 'yes']
+        
+        # Set all the other defaults automatically
+        self.config.update({
+            'spectral_start_step': 1,  # Always start from raw
+            'extraction_format': 'csv',
+            'include_coordinates': False,
+            'skip_figures': False,
+            'summary_format': 'csv',
+            'use_parallel': True,
+            'max_workers': 'auto',
+            'csv_chunksize': 15000,
+            'no_input_preview': False
+        })
+        
+        # Display final configuration summary
+        print("\n" + "="*60)
+        print("CONFIGURATION SUMMARY")
+        print("="*60)
+        print(f"🎯 Starting Step: {self.start_step}")
+        print(f"📷 Camera: {self.camera_type.upper()}")
+        print(f"🔄 Center-based selection: 20,000 pixels")
+        print(f"📊 Spectral range: 400-800nm (with buffers)")
+        print(f"💾 Force Reprocess: {self.config.get('force_reprocess', False)}")
+        
+        if self.config.get('research_mode', False):
+            print(f"🔬 ROI Mode: {self.config.get('num_rois', 10)} regions")
+        else:
+            print(f"🔬 ROI Mode: Disabled")
+        
+        return True
+
+    def get_float_input(self, prompt, default, min_val=None, max_val=None):
+        """Get float input with validation"""
+        while True:
+            try:
+                value = input(f"{prompt} (default: {default}): ").strip()
+                if not value:
+                    return default
+                value = float(value)
+                if min_val is not None and value < min_val:
+                    print(f"❌ Value must be >= {min_val}")
+                    continue
+                if max_val is not None and value > max_val:
+                    print(f"❌ Value must be <= {max_val}")
+                    continue
+                return value
+            except ValueError:
+                print("❌ Please enter a valid number")
+
+    def get_yes_no(self, prompt, default=True):
+        """Get yes/no input"""
+        default_str = "Y/n" if default else "y/N"
+        while True:
+            response = input(f"{prompt} ({default_str}): ").strip().lower()
+            if not response:
+                return default
+            if response in ['y', 'yes', 'true', '1']:
+                return True
+            elif response in ['n', 'no', 'false', '0']:
+                return False
+            else:
+                print("❌ Please enter y/n")
+
+    def extract_spectral_matrix(self, input_file):
+        """Extract all valid pixels with full spectral information - EXACT COPY from working file"""
+        print(f"Loading: {input_file}")
+        
+        input_path = Path(input_file)
+        
+        # Handle different file scenarios
+        if input_path.suffix.lower() == '.bil':
+            # Case 1: We have a .bil file, look for corresponding header file
+            # Try .bil.hdr first, then .hdr
+            bil_hdr_file = input_path.with_suffix('.bil.hdr')
+            hdr_file = input_path.with_suffix('.hdr')
+            
+            if bil_hdr_file.exists():
+                print(f"Using .bil data file with .bil.hdr header: {bil_hdr_file}")
+                img = spectral.open_image(str(bil_hdr_file))
+            elif hdr_file.exists():
+                print(f"Using .bil data file with .hdr header: {hdr_file}")
+                img = spectral.open_image(str(hdr_file))
+            else:
+                # Try to open .bil directly
+                try:
+                    img = spectral.open_image(str(input_file))
+                except Exception as e:
+                    raise FileNotFoundError(f"No .hdr or .bil.hdr file found for {input_file} and direct .bil open failed: {e}")
+        
+        elif input_path.suffix.lower() == '.hdr':
+            # Case 2: We have a .hdr file, open it directly
+            print(f"Using .hdr file: {input_file}")
+            img = spectral.open_image(str(input_file))
+        
+        else:
+            # Case 3: Unknown extension, try direct open
+            try:
+                img = spectral.open_image(str(input_file))
+            except Exception as e:
+                raise ValueError(f"Unsupported file type: {input_path.suffix}. Error: {e}")
+        
+        data = img.load()
+        
+        print(f"Image shape: {data.shape}")
+        print(f"Data type: {data.dtype}")
+        print(f"Data range: {np.nanmin(data):.4f} to {np.nanmax(data):.4f}")
+        
+        # Find valid pixels (not NaN)
+        # Check first band for NaN mask (assuming all bands have same mask)
+        valid_mask = ~np.isnan(data[:, :, 0])
+        # FORCE 2D - remove any extra dimensions
+        valid_mask = np.squeeze(valid_mask)
+        # Ensure it's exactly 2D
+        if valid_mask.ndim != 2:
+            print(f"Warning: valid_mask has {valid_mask.ndim} dimensions, reshaping to 2D")
+            valid_mask = valid_mask.reshape(data.shape[0], data.shape[1])
+
+        valid_pixel_count = np.sum(valid_mask)
+        
+        print(f"Valid pixels: {valid_pixel_count:,} / {data.shape[0] * data.shape[1]:,} ({100*valid_pixel_count/(data.shape[0]*data.shape[1]):.1f}%)")
+        
+        if valid_pixel_count == 0:
+            raise ValueError("No valid pixels found in image!")
+        
+        # Get coordinates of valid pixels
+        valid_coords = np.where(valid_mask)
+        # Make sure we're getting the expected number of coordinate arrays
+        if len(valid_coords) != 2:
+            print(f"Warning: Unexpected coordinate dimensionality ({len(valid_coords)}), adjusting...")
+            # Handle different dimensionality
+            if len(valid_coords) > 2:
+                # Use just the first two dimensions if there are more
+                rows, cols = valid_coords[0], valid_coords[1]
+            else:
+                # Create synthetic coordinates if there's only one dimension
+                rows = valid_coords[0]
+                cols = np.zeros_like(rows)
+        else:
+            # Normal 2D case
+            rows, cols = valid_coords
+        
+        # Extract spectral data for valid pixels more safely
+        try:
+            # Original method
+            spectral_matrix = data[valid_mask, :]
+        except IndexError:
+            print(f"Warning: Using alternative extraction method due to dimensionality issues")
+            # Alternative extraction method
+            rows_flat, cols_flat = rows.flatten(), cols.flatten()
+            bands = data.shape[2]
+            spectral_matrix = np.zeros((len(rows_flat), bands))
+            
+            # Extract each pixel manually
+            for i, (r, c) in enumerate(zip(rows_flat, cols_flat)):
+                spectral_matrix[i, :] = data[r, c, :]
+        
+        print(f"Spectral matrix shape: {spectral_matrix.shape}")
+        print(f"Memory usage: {spectral_matrix.nbytes / (1024**2):.1f} MB")
+
+        print(f"Detailed shape info:")
+        print(f" - data shape: {data.shape}")
+        print(f" - valid_mask shape: {valid_mask.shape}")
+        print(f" - valid_mask dtype: {valid_mask.dtype}")
+        print(f" - valid_coords length: {len(valid_coords)}")
+        
+        # Verify no NaN values in extracted data
+        nan_count = np.sum(np.isnan(spectral_matrix))
+        if nan_count > 0:
+            print(f"⚠️ Warning: {nan_count} NaN values found in extracted spectral matrix")
+        
+        result = {'spectral_matrix': spectral_matrix}
+        
+        # Include coordinates if requested
+        if self.config.get('include_coordinates', False):
+            coordinates = np.column_stack([rows, cols])
+            result['coordinates'] = coordinates
+            print(f"Coordinates shape: {coordinates.shape}")
+        
+        # Include metadata with FILE'S wavelengths (not camera wavelengths)
+        metadata = {
+            'original_shape': data.shape,
+            'valid_pixel_count': valid_pixel_count,
+            'total_pixel_count': data.shape[0] * data.shape[1],
+            'input_file': str(input_file),
+            'camera_type': self.camera_type
+        }
+        
+        # Use FILE metadata wavelengths if available
+        if 'wavelength' in img.metadata:
+            wavelengths = [float(w) for w in img.metadata['wavelength']]
+            metadata['wavelengths'] = wavelengths
+            metadata['wavelength_range'] = [min(wavelengths), max(wavelengths)]
+            print(f"Using {len(wavelengths)} file wavelengths: {min(wavelengths):.1f}-{max(wavelengths):.1f}nm")
+        else:
+            # Fallback to camera wavelengths only if file has no metadata
+            actual_bands = data.shape[2]
+            used_wavelengths = self.camera_wavelengths[:actual_bands]
+            metadata['wavelengths'] = used_wavelengths
+            metadata['wavelength_range'] = [used_wavelengths[0], used_wavelengths[-1]]
+            print(f"Using {len(used_wavelengths)} camera wavelengths: {used_wavelengths[0]:.1f}-{used_wavelengths[-1]:.1f}nm")
+        
+        result['metadata'] = metadata
+        return result
+
+    def save_spectral_data(self, data_dict, output_path, format='csv'):
+        """Save spectral data using ACTUAL wavelengths as headers"""
+        output_path = Path(output_path)
+        
+        if format == 'csv':
+            output_file = output_path.with_suffix('.csv')
+            spectral_df = pd.DataFrame(data_dict['spectral_matrix'])
+            
+            # Use ACTUAL camera wavelengths as headers
+            if 'metadata' in data_dict and 'wavelengths' in data_dict['metadata']:
+                wavelengths = data_dict['metadata']['wavelengths']
+                spectral_df.columns = [f"{w:.4f}nm" for w in wavelengths]  # Keep all decimal places
+            else:
+                spectral_df.columns = [f"band_{i}" for i in range(spectral_df.shape[1])]
+            
+            # NO coordinates - just spectral data
+            final_df = spectral_df
+            
+        if self.optimized_csv_write(final_df, output_file, skip_existing=not self.config.get('force_reprocess', False)):
+            print(f"✓ Saved to CSV: {output_file}")
+            print(f"   Using {len(wavelengths) if 'wavelengths' in data_dict['metadata'] else final_df.shape[1]} calibrated wavelengths")
+            return output_file 
+        
+        return output_file
+
+    def spatial_reduction(self, data: np.ndarray, metadata: dict, output_path: str):
+        """Spatial reduction using center-based OVAL pixel selection - NO THRESHOLD OR BRIGHTNESS FILTERING"""
+        spectral_filter = self.config['spectral_filter']
+        show_boundaries = self.config['show_boundaries']
+        create_input_preview = not self.config.get('no_input_preview', False)
+        
+        print(f"Spatial reduction: Center-based OVAL selection of 20,000 pixels")
+        if spectral_filter:
+            print("SPECTRAL FILTERING: Will keep only 400-800nm bands with buffer bands")
+        print(f"Input shape: {data.shape}")
+        
+        # Generate input preview
+        if create_input_preview:
+            try:
+                preview_path = self.generate_input_preview(data, metadata, output_path)
+                print(f"Input preview generated: {preview_path}")
+            except Exception as e:
+                print(f"⚠️ Warning: Could not generate input preview: {e}")
+        
+        # Apply spectral filtering using ACTUAL camera wavelengths WITH BUFFER BANDS
+        if spectral_filter:
+            print("Starting spectral filtering with buffer bands...")
+            
+            # Use our camera wavelengths instead of metadata wavelengths
+            wavelengths = np.array(self.camera_wavelengths[:data.shape[2]])
+            
+            # Get buffer band indices (includes buffer bands for derivative calculations)
+            buffer_info = self.get_buffer_wavelength_indices()
+            buffer_mask = np.zeros(len(wavelengths), dtype=bool)
+            buffer_mask[buffer_info['buffer_start']:buffer_info['buffer_end']+1] = True
+            
+            # Apply buffer band filtering
+            buffer_bands = np.where(buffer_mask)[0]
+            
+            if len(buffer_bands) > 0:
+                data = data[:, :, buffer_bands]
+                filtered_wavelengths = wavelengths[buffer_bands]
+                
+                # Update metadata with ACTUAL wavelengths
+                new_metadata = metadata.copy()
+                new_metadata['wavelength'] = [str(w) for w in filtered_wavelengths]
+                new_metadata['bands'] = len(buffer_bands)
+                new_metadata['camera_type'] = self.camera_type
+                metadata = new_metadata
+                
+                print(f"Spectral filtering applied:")
+                print(f"  Original bands: {len(wavelengths)} ({wavelengths[0]:.1f}-{wavelengths[-1]:.1f}nm)")
+                print(f"  Buffer bands: {len(buffer_bands)} ({filtered_wavelengths[0]:.1f}-{filtered_wavelengths[-1]:.1f}nm)")
+                print(f"  Target range: {buffer_info['target_wavelengths'][0]:.1f}-{buffer_info['target_wavelengths'][-1]:.1f}nm")
+                print(f"  New shape: {data.shape}")
+                print(f"  Spectral reduction: {100*(1-len(buffer_bands)/len(wavelengths)):.1f}%")
+        
+        rows, cols, bands = data.shape
+        center_y, center_x = rows // 2, cols // 2
+        
+        # Data validity checks
+        if np.all(np.isnan(data)):
+            print("⚠️ ERROR: All data values are NaN")
+            return False
+        
+        valid_pixels = np.sum(~np.isnan(data))
+        total_pixels = data.size
+        valid_percentage = (valid_pixels / total_pixels) * 100
+        
+        print(f"Data validity: {valid_pixels:,}/{total_pixels:,} valid pixels ({valid_percentage:.1f}%)")
+        
+        if valid_percentage < 5:
+            print(f"⚠️ ERROR: Too few valid pixels ({valid_percentage:.1f}%)")
+            return False
+
+        # CENTER-BASED OVAL PIXEL SELECTION - Select 15,000 pixels from center in oval shape
+        target_pixel_count = 10000
+        
+        # Create grayscale for pixel selection (only used to find valid pixels)
+        grayscale = np.nanmean(data, axis=2)
+        basic_mask = ~np.isnan(grayscale)  # Just find non-NaN pixels, no threshold
+        
+        # Get coordinates of all valid pixels 
+        valid_coords = np.where(basic_mask)
+        valid_rows, valid_cols = valid_coords[0], valid_coords[1]
+        
+        # Calculate ELLIPTICAL distance from center for each valid pixel
+        # Make it wider horizontally than vertically (ellipse with a > b)
+        a = 1.0   # Horizontal semi-axis (wider)
+        b = 0.8   # Vertical semi-axis (narrower) - makes it 20% shorter vertically
+        
+        # Elliptical distance formula: sqrt((x-cx)²/a² + (y-cy)²/b²)
+        elliptical_distances = np.sqrt(
+            ((valid_cols - center_x) ** 2) / (a ** 2) + 
+            ((valid_rows - center_y) ** 2) / (b ** 2)
+        )
+        
+        # Sort pixels by elliptical distance from center (closest first)
+        distance_indices = np.argsort(elliptical_distances)
+        
+        # Select the closest pixels up to target_pixel_count
+        total_valid = len(distance_indices)
+        if total_valid >= target_pixel_count:
+            # Take the closest 20,000 pixels to center (in elliptical shape)
+            selected_indices = distance_indices[:target_pixel_count]
+            
+            # Create sample mask with only the selected center pixels
+            sample_mask = np.zeros_like(basic_mask)
+            for idx in selected_indices:
+                row, col = valid_rows[idx], valid_cols[idx]
+                sample_mask[row, col] = True
+            
+            max_distance = elliptical_distances[distance_indices[target_pixel_count-1]]
+            min_distance = elliptical_distances[distance_indices[0]]
+            
+            print(f"Center-based OVAL pixel selection ({target_pixel_count:,} pixels from center):")
+            print(f"  Total valid pixels: {total_valid:,}")
+            print(f"  Selected center pixels: {np.sum(sample_mask):,}")
+            print(f"  Elliptical distance range: {min_distance:.1f} - {max_distance:.1f}")
+            print(f"  Center coordinates: ({center_y}, {center_x})")
+            print(f"  Oval shape: horizontal/vertical ratio = {a/b:.1f}:1")
+        else:
+            print(f"⚠️ Warning: Only {total_valid} valid pixels found, using all of them instead of {target_pixel_count:,}")
+            sample_mask = basic_mask
+            max_distance = np.max(elliptical_distances) if len(elliptical_distances) > 0 else 0
+            min_distance = np.min(elliptical_distances) if len(elliptical_distances) > 0 else 0
+        
+        # CHECK IF SAMPLE MASK HAS ANY VALID PIXELS
+        if not np.any(sample_mask):
+            print("⚠️ ERROR: No valid sample pixels found!")
+            return False
+        
+        # Generate boundary visualization if requested (show the oval selection)
+        if show_boundaries:
+            try:
+                self.generate_oval_visualization(data, sample_mask, center_y, center_x, max_distance, a, b, output_path)
+            except Exception as e:
+                print(f"⚠️ Warning: Could not generate boundary visualization: {e}")
+        
+        # Get bounding box and crop
+        sample_coords = np.where(sample_mask)
+        
+        if len(sample_coords[0]) == 0 or len(sample_coords[1]) == 0:
+            print("⚠️ ERROR: No sample coordinates found for cropping!")
+            return False
+        
+        min_y = np.min(sample_coords[0])
+        max_y = np.max(sample_coords[0])
+        min_x = np.min(sample_coords[1])
+        max_x = np.max(sample_coords[1])
+        
+        cropped_data = data[min_y:max_y+1, min_x:max_x+1, :]
+        cropped_mask = sample_mask[min_y:max_y+1, min_x:max_x+1]
+        
+        # ROI processing in research mode
+        if self.config.get('research_mode', False) and self.config.get('enable_roi_splitting', False):
+            try:
+                print(f"\n[RESEARCH] RESEARCH MODE: ROI Mask Creation")
+                print("-" * 40)
+                
+                roi_result = self.create_roi_mask(cropped_mask, self.config.get('num_rois', 10))
+                
+                if roi_result is not None:
+                    roi_mask, roi_stats = roi_result
+                    
+                    roi_vis_path, roi_mask_path = self.visualize_roi_boundaries(
+                        cropped_data, cropped_mask, roi_mask, roi_stats, output_path
+                    )
+                    
+                    self.roi_data = {
+                        'roi_mask': roi_mask,
+                        'roi_stats': roi_stats,
+                        'num_rois': len(roi_stats),
+                        'output_path': output_path
+                    }
+                    
+                    roi_data_path = output_path + '_ROI_data.npz'
+                    np.savez_compressed(roi_data_path, 
+                                    roi_mask=roi_mask, 
+                                    roi_stats=roi_stats,
+                                    num_rois=len(roi_stats))
+                    print(f"   - Saved ROI data for later use: {roi_data_path}")
+                    
+                    print(f"✓ ROI mask created:")
+                    print(f"   - {len(roi_stats)} ROI regions defined")
+                    print(f"   - Total pixels: {sum(roi_stats.values()):,}")
+                
+            except Exception as e:
+                print(f"❌ Error in ROI processing: {e}")
+                print("   Continuing with normal processing...")
+        
+        # Apply mask to cropped data
+        final_cropped = cropped_data.copy().astype(np.float32)
+        final_cropped[~cropped_mask, :] = np.nan
+        
+        print(f"Reduced shape: {final_cropped.shape}")
+        print(f"Sample pixels with data: {np.sum(cropped_mask):,}")
+        
+        # Save the reduced data
+        try:
+            output_hdr = output_path + '.hdr'
+            
+            new_metadata = metadata.copy()
+            new_metadata['lines'] = final_cropped.shape[0]
+            new_metadata['samples'] = final_cropped.shape[1]
+            new_metadata['bands'] = final_cropped.shape[2]
+            new_metadata['interleave'] = 'bil'
+            
+            final_cropped = final_cropped.astype(np.float32)
+            
+            spectral.envi.save_image(output_hdr, final_cropped, 
+                                metadata=new_metadata, 
+                                force=True, 
+                                ext='')
+            
+            # Rename files to .bil/.bil.hdr format
+            bil_target = output_path + '.bil'
+            hdr_target = output_path + '.bil.hdr'
+            
+            created_files = []
+            for ext in ['', '.bil', '.bip', '.bsq']:
+                test_file = output_path + ext
+                if os.path.exists(test_file):
+                    created_files.append(test_file)
+            
+            # Remove target files if they exist
+            if os.path.exists(bil_target):
+                os.remove(bil_target)
+            if os.path.exists(hdr_target):
+                os.remove(hdr_target)
+            
+            if created_files:
+                os.rename(created_files[0], bil_target)
+                
+            if os.path.exists(output_hdr) and output_hdr != hdr_target:
+                os.rename(output_hdr, hdr_target)
+            
+            # Verify
+            test_img = spectral.open_image(hdr_target)
+            test_data = test_img.load()
+            
+            if test_data.shape == final_cropped.shape:
+                print("✓ Verification successful!")
+                return True
+            else:
+                print(f"⚠️ Shape mismatch: {test_data.shape} vs {final_cropped.shape}")
+                return False
+                
+        except Exception as e:
+            print(f"Error saving: {e}")
+            return False
+
+    def generate_input_preview(self, data: np.ndarray, metadata: dict, output_path: str):
+        """Generate and save RGB preview image"""
+        print("Generating input preview image...")
+        
+        wavelengths = metadata.get('wavelength', [])
+        rgb_preview = self.create_rgb_preview(data, wavelengths, natural_color=True)
+        
+        contrast = 1.0
+        rgb_preview = ((rgb_preview - 0.5) * contrast) + 0.5
+        rgb_preview = np.clip(rgb_preview, 0, 1)
+        rgb_preview = rgb_preview * 2.2
+        
+        plt.figure(figsize=(10, 8))
+        plt.imshow(rgb_preview, interpolation='bilinear')
+        plt.title("Input Hyperspectral Data (RGB Preview)", fontsize=14)
+        plt.axis('off')
+        
+        rows, cols, bands = data.shape
+        info_text = f"Shape: {rows} × {cols} × {bands}\n"
+        
+        if wavelengths and len(wavelengths) > 0:
+            try:
+                wave_floats = [float(w) for w in wavelengths]
+                info_text += f"Wavelength range: {min(wave_floats):.1f} - {max(wave_floats):.1f}nm\n"
+                
+                wavelengths_array = np.array(wave_floats)
+                r_band = np.argmin(np.abs(wavelengths_array - 641.0))
+                g_band = np.argmin(np.abs(wavelengths_array - 550.9))
+                b_band = np.argmin(np.abs(wavelengths_array - 460.2))
+                
+                info_text += f"RGB bands: R={wavelengths_array[r_band]:.1f}nm, "
+                info_text += f"G={wavelengths_array[g_band]:.1f}nm, "
+                info_text += f"B={wavelengths_array[b_band]:.1f}nm\n"
+            except:
+                pass
+        
+        info_text += f"Data range: {np.nanmin(data):.4f} to {np.nanmax(data):.4f}"
+        
+        plt.figtext(0.02, 0.02, info_text, fontsize=10, 
+                    bbox=dict(facecolor='white', alpha=0.8, boxstyle="round,pad=0.5"),
+                    verticalalignment='bottom')
+        
+        preview_path = output_path + '_RGB.png'
+        plt.savefig(preview_path, dpi=200, bbox_inches='tight', 
+                    facecolor='white', edgecolor='none')
+        plt.close()
+        print(f"✓ Saved natural color preview: {preview_path}")
+        return preview_path
+
+    def create_rgb_preview(self, data: np.ndarray, wavelengths: list = None, natural_color: bool = True):
+        """Create RGB preview from hyperspectral data matching Spectranon exactly"""
+        if wavelengths is None or len(wavelengths) == 0:
+            num_bands = data.shape[2]
+            r_band = int(num_bands * 0.75)
+            g_band = int(num_bands * 0.45) 
+            b_band = int(num_bands * 0.15)
+        else:
+            wavelengths = np.array([float(w) for w in wavelengths])
+            r_band = np.argmin(np.abs(wavelengths - 641.0))
+            g_band = np.argmin(np.abs(wavelengths - 550.9))
+            b_band = np.argmin(np.abs(wavelengths - 460.2))
+        
+        rgb = np.zeros((data.shape[0], data.shape[1], 3))
+        rgb[:, :, 0] = np.squeeze(data[:, :, r_band])
+        rgb[:, :, 1] = np.squeeze(data[:, :, g_band])
+        rgb[:, :, 2] = np.squeeze(data[:, :, b_band])
+        
+        if natural_color:
+            for i in range(3):
+                band = rgb[:, :, i]
+                valid_data = band[~np.isnan(band)]
+                
+                if len(valid_data) > 0:
+                    min_val = np.min(valid_data)
+                    max_val = np.max(valid_data)
+                    
+                    if max_val > min_val:
+                        rgb[:, :, i] = (band - min_val) / (max_val - min_val)
+                    else:
+                        rgb[:, :, i] = 0.5
+            
+            rgb = np.clip(rgb, 0, 1)
+            
+            # Color balance adjustment
+            rgb[:, :, 0] *= 0.62  # Reduce red slightly
+            rgb[:, :, 1] *= 0.63  # Reduce green slightly  
+            rgb[:, :, 2] *= 1.40  # Boost blue
+            
+            rgb = np.clip(rgb, 0, 1)
+            
+        return rgb
+
+    def generate_boundary_visualization(self, data: np.ndarray, sample_mask: np.ndarray, boundary_points: list, output_path: str):
+        """Generate boundary visualization image"""
+        try:
+            wavelengths = self.camera_wavelengths[:data.shape[2]]
+            rgb_preview = self.create_rgb_preview(data, wavelengths, natural_color=True)
+            
+            # Create overlay
+            overlay = rgb_preview.copy()
+            
+            # Highlight boundary points in red
+            for point in boundary_points:
+                y, x = point
+                if 0 <= y < overlay.shape[0] and 0 <= x < overlay.shape[1]:
+                    overlay[y, x, :] = [1, 0, 0]  # Red
+            
+            # Show sample mask as semi-transparent overlay
+            mask_overlay = np.zeros_like(overlay)
+            mask_overlay[:, :, 1] = sample_mask.astype(float) * 0.3  # Green tint
+            
+            final_overlay = np.clip(overlay + mask_overlay, 0, 1)
+            
+            plt.figure(figsize=(12, 8))
+            plt.imshow(final_overlay)
+            plt.title("Sample Boundary Detection", fontsize=14)
+            plt.axis('off')
+            
+            boundary_path = output_path + '_boundaries.png'
+            plt.savefig(boundary_path, dpi=200, bbox_inches='tight')
+            plt.close()
+            
+            print(f"✓ Saved boundary visualization: {boundary_path}")
+            
+        except Exception as e:
+            print(f"⚠️ Warning: Could not create boundary visualization: {e}")
+
+    def generate_oval_visualization(self, data: np.ndarray, sample_mask: np.ndarray, center_y: int, center_x: int, max_distance: float, a: float, b: float, output_path: str):
+        """Generate visualization showing the oval-based pixel selection"""
+        try:
+            wavelengths = self.camera_wavelengths[:data.shape[2]]
+            rgb_preview = self.create_rgb_preview(data, wavelengths, natural_color=True)
+            
+            # Create overlay
+            overlay = rgb_preview.copy()
+            
+            # Highlight selected pixels in green with transparency
+            overlay[sample_mask] = overlay[sample_mask] * 0.7 + np.array([0, 1, 0]) * 0.3
+            
+            # Draw center point
+            if 0 <= center_y < overlay.shape[0] and 0 <= center_x < overlay.shape[1]:
+                overlay[center_y, center_x, :] = [1, 0, 0]  # Red center point
+            
+            plt.figure(figsize=(12, 8))
+            plt.imshow(overlay)
+            plt.title(f"Oval-Based Pixel Selection\nSelected: {np.sum(sample_mask):,} pixels in oval shape (ratio {a/b:.1f}:1)", fontsize=14)
+            
+            # Add center marker
+            plt.scatter(center_x, center_y, c='red', marker='+', s=100, linewidths=3, label='Center')
+            
+            # Draw oval outline for reference
+            theta = np.linspace(0, 2*np.pi, 100)
+            # Convert elliptical distance back to pixel coordinates
+            # For visualization, use max_distance as the elliptical radius
+            oval_x = center_x + max_distance * a * np.cos(theta)
+            oval_y = center_y + max_distance * b * np.sin(theta)
+            plt.plot(oval_x, oval_y, 'red', linestyle='--', alpha=0.7, linewidth=2, label='Oval boundary')
+            
+            plt.legend()
+            plt.axis('off')
+            
+            boundary_path = output_path + '_oval_selection.png'
+            plt.savefig(boundary_path, dpi=200, bbox_inches='tight')
+            plt.close()
+            
+            print(f"✓ Saved oval selection visualization: {boundary_path}")
+            
+        except Exception as e:
+            print(f"⚠️ Warning: Could not create oval visualization: {e}")
+
+    def create_roi_mask(self, sample_mask, num_rois=10):
+        """Create ROI mask by splitting valid sample pixels into regions using spatial clustering"""
+        print(f"🎯 Creating {num_rois} ROIs from sample mask...")
+        
+        # Get valid pixel coordinates
+        valid_coords = np.where(sample_mask)
+        if len(valid_coords[0]) == 0:
+            print("❌ No valid pixels found for ROI creation")
+            return None
+            
+        # Combine coordinates for clustering
+        coordinates = np.column_stack([valid_coords[0], valid_coords[1]])
+        
+        print(f"   Clustering {len(coordinates)} valid pixels into {num_rois} regions...")
+        
+        # Use K-means clustering to group pixels spatially
+        if SKLEARN_AVAILABLE and KMeans is not None:
+            try:
+                # Try K-means first
+                kmeans = KMeans(n_clusters=num_rois, random_state=42, n_init=10)
+                cluster_labels = kmeans.fit_predict(coordinates)
+                
+                # Check if we actually got the expected number of clusters
+                unique_labels = np.unique(cluster_labels)
+                if len(unique_labels) < num_rois:
+                    print(f"   K-means only created {len(unique_labels)} clusters, using grid method for {num_rois} ROIs")
+                    return self._create_grid_based_rois(sample_mask, num_rois)
+                    
+            except Exception as e:
+                print(f"   K-means clustering failed: {e}")
+                print("   Using grid-based ROI method instead")
+                return self._create_grid_based_rois(sample_mask, num_rois)
+        else:
+            # Fallback method if sklearn is not available
+            print("   Using grid-based ROI method (sklearn not available)")
+            return self._create_grid_based_rois(sample_mask, num_rois)
+        
+        # Create ROI mask
+        roi_mask = np.zeros(sample_mask.shape, dtype=int)
+        
+        # Assign cluster labels to mask (1-indexed for better visualization)
+        for i, (row, col) in enumerate(coordinates):
+            roi_mask[row, col] = cluster_labels[i] + 1
+            
+        # Get ROI statistics - only include ROIs that actually have pixels
+        roi_stats = {}
+        for roi_id in range(1, num_rois + 1):
+            roi_pixels = np.sum(roi_mask == roi_id)
+            if roi_pixels > 0:  # Only include ROIs with pixels
+                roi_stats[roi_id] = roi_pixels
+            
+        print(f"   ✓ Created {len(roi_stats)} ROIs with pixels:")
+        for roi_id, pixel_count in roi_stats.items():
+            print(f"     ROI {roi_id}: {pixel_count} pixels")
+            
+        # Check if we have fewer ROIs than requested
+        if len(roi_stats) < num_rois:
+            print(f"   ⚠️  Only {len(roi_stats)} ROIs created (requested {num_rois})")
+            print(f"   This can happen with small samples or clustered data")
+            
+        return roi_mask, roi_stats
+
+    def _create_grid_based_rois(self, sample_mask, num_rois):
+        """Fallback method to create ROIs using grid-based approach"""
+        rows, cols = sample_mask.shape
+        
+        # Calculate grid dimensions
+        grid_rows = int(np.ceil(np.sqrt(num_rois)))
+        grid_cols = int(np.ceil(num_rois / grid_rows))
+        
+        roi_mask = np.zeros(sample_mask.shape, dtype=int)
+        
+        row_step = rows // grid_rows
+        col_step = cols // grid_cols
+        
+        roi_id = 1
+        roi_stats = {}
+        
+        for grid_row in range(grid_rows):
+            for grid_col in range(grid_cols):
+                if roi_id > num_rois:
+                    break
+                    
+                # Define ROI boundaries
+                start_row = grid_row * row_step
+                end_row = min((grid_row + 1) * row_step, rows)
+                start_col = grid_col * col_step
+                end_col = min((grid_col + 1) * col_step, cols)
+                
+                # Apply ROI to valid sample pixels only
+                roi_region = sample_mask[start_row:end_row, start_col:end_col]
+                roi_mask[start_row:end_row, start_col:end_col][roi_region] = roi_id
+                
+                roi_stats[roi_id] = np.sum(roi_mask == roi_id)
+                roi_id += 1
+                
+        return roi_mask, roi_stats
+
+    def visualize_roi_boundaries(self, data, sample_mask, roi_mask, roi_stats, output_path):
+        """Create visualization of ROI boundaries overlaid on true color image"""
+        print("🖼️  Creating ROI boundary visualization...")
+        
+        try:
+            # Create true color RGB image
+            wavelengths = self.camera_wavelengths[:data.shape[2]]
+            rgb_image = self.create_rgb_preview(data, wavelengths, natural_color=True)
+            
+            # Create figure with multiple subplots
+            fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+            
+            # 1. Original RGB image
+            axes[0, 0].imshow(rgb_image)
+            axes[0, 0].set_title("Original RGB Image", fontsize=14)
+            axes[0, 0].axis('off')
+            
+            # 2. Sample mask
+            sample_overlay = rgb_image.copy()
+            sample_overlay[~sample_mask] = sample_overlay[~sample_mask] * 0.3  # Darken non-sample areas
+            axes[0, 1].imshow(sample_overlay)
+            axes[0, 1].set_title("Sample Region", fontsize=14)
+            axes[0, 1].axis('off')
+            
+            # 3. ROI boundaries
+            roi_overlay = rgb_image.copy()
+            
+            # Create colormap for ROIs
+            num_rois = len(roi_stats)
+            colors = plt.cm.Set3(np.linspace(0, 1, num_rois))
+            
+            # Draw ROI boundaries
+            for roi_id in range(1, num_rois + 1):
+                roi_pixels = (roi_mask == roi_id)
+                if np.any(roi_pixels):
+                    # Create boundary using edge detection
+                    if CV2_AVAILABLE and cv2 is not None:
+                        try:
+                            # Use OpenCV for better edge detection
+                            roi_binary = roi_pixels.astype(np.uint8)
+                            contours, _ = cv2.findContours(roi_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                            
+                            # Draw contours on overlay
+                            for contour in contours:
+                                for point in contour:
+                                    y, x = point[0][1], point[0][0]
+                                    if 0 <= y < roi_overlay.shape[0] and 0 <= x < roi_overlay.shape[1]:
+                                        roi_overlay[y, x] = colors[roi_id - 1][:3]
+                        except Exception as e:
+                            print(f"   Warning: OpenCV contour detection failed: {e}")
+                            # Fallback to simple highlighting
+                            roi_color = colors[roi_id - 1][:3]
+                            roi_overlay[roi_pixels] = roi_overlay[roi_pixels] * 0.7 + np.array(roi_color) * 0.3
+                    else:
+                        # Fallback: highlight ROI pixels with transparency
+                        roi_color = colors[roi_id - 1][:3]
+                        roi_overlay[roi_pixels] = roi_overlay[roi_pixels] * 0.7 + np.array(roi_color) * 0.3
+            
+            axes[1, 0].imshow(roi_overlay)
+            axes[1, 0].set_title(f"ROI Boundaries ({num_rois} regions)", fontsize=14)
+            axes[1, 0].axis('off')
+            
+            # 4. ROI statistics bar chart
+            roi_ids = list(roi_stats.keys())
+            pixel_counts = list(roi_stats.values())
+            
+            bars = axes[1, 1].bar(roi_ids, pixel_counts, color=colors[:len(roi_ids)])
+            axes[1, 1].set_title("ROI Pixel Counts", fontsize=14)
+            axes[1, 1].set_xlabel("ROI ID")
+            axes[1, 1].set_ylabel("Number of Pixels")
+            axes[1, 1].grid(True, alpha=0.3)
+            
+            # Add value labels on bars
+            for i, (bar, count) in enumerate(zip(bars, pixel_counts)):
+                axes[1, 1].text(bar.get_x() + bar.get_width()/2, bar.get_height() + max(pixel_counts)*0.01,
+                               str(count), ha='center', va='bottom', fontsize=10)
+            
+            # Add overall statistics
+            total_pixels = sum(pixel_counts)
+            avg_pixels = total_pixels / len(pixel_counts) if pixel_counts else 0
+            
+            fig.suptitle(f"ROI Analysis - Total: {total_pixels:,} pixels | Average: {avg_pixels:.0f} pixels/ROI", 
+                        fontsize=16, fontweight='bold')
+            
+            plt.tight_layout()
+            
+            # Save the visualization
+            roi_vis_path = output_path + '_ROI_analysis.png'
+            plt.savefig(roi_vis_path, dpi=300, bbox_inches='tight', 
+                       facecolor='white', edgecolor='none')
+            plt.close()
+            
+            print(f"✓ Saved ROI visualization: {roi_vis_path}")
+            
+            # Save ROI mask as separate file for later use
+            roi_mask_path = output_path + '_ROI_mask.png'
+            plt.figure(figsize=(10, 8))
+            plt.imshow(roi_mask, cmap='tab20', vmin=0, vmax=num_rois)
+            plt.colorbar(label='ROI ID', shrink=0.8)
+            plt.title(f"ROI Mask ({num_rois} regions)")
+            plt.axis('off')
+            plt.savefig(roi_mask_path, dpi=200, bbox_inches='tight')
+            plt.close()
+            
+            print(f"✓ Saved ROI mask: {roi_mask_path}")
+            
+            return roi_vis_path, roi_mask_path
+            
+        except Exception as e:
+            print(f"❌ Error creating ROI visualization: {e}")
+            return None, None
+
+
+
+    def extract_roi_spectral_data(self, data, roi_mask, roi_stats, output_path):
+        """Extract spectral data for each ROI separately"""
+        print("📊 Extracting ROI-specific spectral data...")
+        
+        try:
+            roi_spectral_data = {}
+            
+            # Get wavelengths
+            wavelengths = self.camera_wavelengths[:data.shape[2]]
+            wavelength_labels = [f"{w:.1f}nm" for w in wavelengths]
+            
+            for roi_id in roi_stats.keys():
+                # Get pixels belonging to this ROI
+                roi_pixels = (roi_mask == roi_id)
+                
+                if np.any(roi_pixels):
+                    # Extract spectral data for this ROI
+                    roi_coords = np.where(roi_pixels)
+                    roi_spectra = data[roi_coords[0], roi_coords[1], :]
+                    
+                    # Create DataFrame for this ROI
+                    pixel_columns = [f"ROI_{roi_id}_Pixel_{i+1}" for i in range(roi_spectra.shape[0])]
+                    roi_df = pd.DataFrame(roi_spectra.T, columns=pixel_columns)
+                    roi_df.insert(0, 'Wavelengths', wavelength_labels)
+                    
+                    # Save individual ROI CSV
+                    roi_csv_path = output_path + f'_ROI_{roi_id}_spectral.csv'
+                    roi_df.to_csv(roi_csv_path, index=False)
+                    
+                    # Calculate ROI statistics
+                    roi_mean = np.mean(roi_spectra, axis=0)
+                    roi_std = np.std(roi_spectra, axis=0)
+                    roi_min = np.min(roi_spectra, axis=0)
+                    roi_max = np.max(roi_spectra, axis=0)
+                    
+                    # Store ROI data
+                    roi_spectral_data[roi_id] = {
+                        'mean': roi_mean,
+                        'std': roi_std,
+                        'min': roi_min,
+                        'max': roi_max,
+                        'pixel_count': roi_spectra.shape[0],
+                        'csv_path': roi_csv_path
+                    }
+                    
+                    print(f"   ✓ ROI {roi_id}: {roi_spectra.shape[0]} pixels extracted")
+            
+            # Create combined ROI statistics file
+            combined_stats_path = output_path + '_ROI_combined_statistics.csv'
+            stats_data = []
+            
+            for roi_id, roi_data in roi_spectral_data.items():
+                for i, wavelength in enumerate(wavelengths):
+                    stats_data.append({
+                        'ROI_ID': roi_id,
+                        'Wavelength': f"{wavelength:.1f}nm",
+                        'Mean': roi_data['mean'][i],
+                        'Std': roi_data['std'][i],
+                        'Min': roi_data['min'][i],
+                        'Max': roi_data['max'][i],
+                        'Pixel_Count': roi_data['pixel_count']
+                    })
+            
+            combined_df = pd.DataFrame(stats_data)
+            combined_df.to_csv(combined_stats_path, index=False)
+            
+            print(f"✓ Saved combined ROI statistics: {combined_stats_path}")
+            print(f"✓ Extracted spectral data for {len(roi_spectral_data)} ROIs")
+            
+            return roi_spectral_data, combined_stats_path
+            
+        except Exception as e:
+            print(f"❌ Error extracting ROI spectral data: {e}")
+            return None, None
+
+    def extract_roi_pixels_to_csv(self, input_file):
+        """Extract pixels for each ROI separately during Step 2 - each ROI becomes an independent sample"""
+        print(f"[RESEARCH] RESEARCH MODE: Extracting ROI pixels from {Path(input_file).stem}")
+        
+        # Temporarily enable coordinate inclusion for ROI processing
+        original_include_coords = self.config.get('include_coordinates', False)
+        self.config['include_coordinates'] = True
+        
+        # Load the reduced spectral data WITH coordinates
+        extraction_result = self.extract_spectral_matrix(input_file)
+        
+        # Restore original coordinate setting
+        self.config['include_coordinates'] = original_include_coords
+        
+        if not extraction_result:
+            print("❌ Could not extract spectral matrix")
+            return []
+        
+        # Get file info for processing
+        input_path = Path(input_file)
+        base_name = input_path.stem.replace('.bil', '')  # Remove .bil from stem if present
+        
+        # Check if we have ROI data stored from Step 1, or try to load from file
+        if not hasattr(self, 'roi_data') or not self.roi_data:
+            # Try to load ROI data from file if not in memory
+            roi_data_file = input_path.parent / f"{base_name}_ROI_data.npz"
+            if roi_data_file.exists():
+                print(f"   Loading ROI data from file: {roi_data_file}")
+                try:
+                    roi_data = np.load(roi_data_file)
+                    self.roi_data = {
+                        'roi_mask': roi_data['roi_mask'],
+                        'roi_stats': roi_data['roi_stats'].item(),
+                        'num_rois': int(roi_data['num_rois'])
+                    }
+                except Exception as e:
+                    print(f"   ❌ Error loading ROI data: {e}")
+                    return []
+            else:
+                print("   ❌ No ROI data available from Step 1 or file")
+                return []
+        
+        roi_mask = self.roi_data['roi_mask']
+        roi_stats = self.roi_data['roi_stats']
+        num_rois = self.roi_data['num_rois']
+        
+        print(f"   Using ROI data from Step 1: {num_rois} regions")
+        
+        # Force coordinate inclusion for ROI processing
+        original_include_coords = self.config.get('include_coordinates', False)
+        self.config['include_coordinates'] = True
+        
+        # Load the reduced spectral data WITH coordinates
+        extraction_result = self.extract_spectral_matrix(input_file)
+        
+        # Restore original setting
+        self.config['include_coordinates'] = original_include_coords
+        
+        if not extraction_result:
+            print("❌ Could not extract spectral matrix")
+            return []
+        
+        # Get the spectral matrix and coordinates
+        spectral_matrix = extraction_result['spectral_matrix']
+        wavelengths = extraction_result['metadata'].get('wavelengths', self.camera_wavelengths[:spectral_matrix.shape[1]])
+        
+        # Get coordinates from the extraction result
+        if 'coordinates' in extraction_result:
+            coordinates = extraction_result['coordinates']
+            print(f"   Using extracted coordinates: {len(coordinates)} pixels")
+        else:
+            print("❌ No coordinates available in extraction result")
+            return []
+        
+        created_files = []
+        
+        # Debug: Check ROI mask and stats
+        print(f"   Debug: ROI stats keys: {list(roi_stats.keys())}")
+        unique_roi_ids = np.unique(roi_mask)
+        print(f"   Debug: ROI mask unique values: {unique_roi_ids}")
+        
+        # Extract pixels for each ROI
+        for roi_id in range(1, num_rois + 1):
+            if roi_id not in roi_stats:
+                print(f"   ⚠️  ROI {roi_id} not in roi_stats")
+                continue
+                
+            # Find pixels belonging to this ROI
+            roi_pixel_indices = self.map_pixels_to_roi(coordinates, roi_mask, roi_id)
+            
+            if len(roi_pixel_indices) == 0:
+                print(f"   ⚠️  No pixels found for ROI {roi_id} during mapping")
+                continue
+            
+            # Extract spectral data for this ROI and calculate mean
+            roi_spectral_data = spectral_matrix[roi_pixel_indices, :]
+            
+            # Calculate mean spectrum for this ROI
+            roi_mean_spectrum = np.mean(roi_spectral_data, axis=0)
+            
+            # Create DataFrame in TRANSPOSED format - wavelengths as columns, sample as row
+            # This matches the expected format for the spectral processing pipeline
+            wavelength_labels = [f"{w:.1f}nm" for w in wavelengths]
+            
+            # Create sample name with ROI info for proper parsing
+            sample_components = self.parse_sample_components(base_name)
+            sample_name_with_roi = f"{sample_components['Genus']}_{sample_components['Species']}_{sample_components.get('Strain_ID', '')}_{sample_components.get('Concentration', '')}_{sample_components.get('Replicate', '')}_ROI_{roi_id}".replace('__', '_').strip('_')
+            
+            # Create single-row DataFrame with wavelengths as columns
+            roi_df = pd.DataFrame([roi_mean_spectrum], columns=wavelength_labels, index=[sample_name_with_roi])
+            
+            # Create output directory structure in ROI-specific directory
+            genus_species_dir = self.BASE_DIRS['roi_extracted'] / self.parse_filename_for_directory(base_name)
+            genus_species_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Create ROI-specific filename
+            roi_filename = f"{base_name}_ROI_{roi_id}_spectral.csv"
+            output_path = genus_species_dir / roi_filename
+            
+            # Save the CSV file
+            if self.optimized_csv_write(roi_df, output_path, skip_existing=not self.config.get('force_reprocess', False)):
+                print(f"   ✓ ROI {roi_id}: Mean of {roi_spectral_data.shape[0]} pixels → {output_path.name}")
+                created_files.append(output_path)
+            else:
+                print(f"   ⏭️  ROI {roi_id}: Skipped (file exists)")
+                created_files.append(output_path)
+        
+        print(f"✓ Created {len(created_files)} ROI CSV files")
+        return created_files
+
+    def save_standard_extraction(self, extraction_result, input_file):
+        """Save standard extraction for non-ROI processing"""
+        input_path = Path(input_file)
+        base_name = input_path.stem.replace('.bil', '')
+        
+        genus_species_dir = self.BASE_DIRS['extracted'] / self.parse_filename_for_directory(base_name)
+        genus_species_dir.mkdir(parents=True, exist_ok=True)
+        
+        output_file = genus_species_dir / f"{base_name}_spectral.csv"
+        return self.save_spectral_data(extraction_result, output_file, format='csv')
+
+    def map_pixels_to_roi(self, coordinates, roi_mask, roi_id):
+        """Map extracted pixel coordinates to ROI mask"""
+        # This maps the coordinates from the extracted pixels to the ROI mask
+        # coordinates: Nx2 array of (row, col) coordinates from extracted pixels
+        # roi_mask: 2D array with ROI labels
+        # roi_id: ID of the ROI to extract
+        
+        print(f"     Mapping ROI {roi_id}: {len(coordinates)} coordinates vs {roi_mask.shape} mask")
+        
+        roi_indices = []
+        roi_mask_pixel_count = np.sum(roi_mask == roi_id)
+        out_of_bounds = 0
+        
+        for i, (row, col) in enumerate(coordinates):
+            # Check if the coordinate falls within the ROI mask bounds
+            if (0 <= row < roi_mask.shape[0] and 0 <= col < roi_mask.shape[1]):
+                if roi_mask[row, col] == roi_id:
+                    roi_indices.append(i)
+            else:
+                out_of_bounds += 1
+        
+        print(f"     ROI {roi_id}: Expected {roi_mask_pixel_count} pixels, found {len(roi_indices)} matches")
+        if out_of_bounds > 0:
+            print(f"     Warning: {out_of_bounds} coordinates were out of bounds")
+        
+        return roi_indices
+
+    def reconstruct_pixel_coordinates(self, input_file):
+        """Reconstruct pixel coordinates from the reduced file"""
+        try:
+            img = spectral.open_image(str(input_file))
+            data = img.load()
+            
+            # Find valid pixels (same logic as in extract_spectral_matrix)
+            valid_mask = ~np.isnan(data[:, :, 0])
+            valid_coords = np.where(valid_mask)
+            coordinates = np.column_stack([valid_coords[0], valid_coords[1]])
+            
+            return coordinates
+            
+        except Exception as e:
+            print(f"❌ Error reconstructing coordinates: {e}")
+            return np.array([]).reshape(0, 2)
+
+    def process_raw_data(self, csv_files):
+        """Process raw CSV data using camera-specific wavelengths with buffer bands"""
+        print("Processing raw data...")
+        
+        main_data_df = []
+        wavelength_ranges = self.get_wavelength_ranges_for_processing()
+        
+        for csv_file in csv_files:
+            try:
+                print(f"🔄 Processing raw data for: {csv_file.name}")
+                
+                # Read the CSV file with error handling
+                try:
+                    df = pd.read_csv(csv_file)
+                except Exception:
+                    df = pd.read_csv(csv_file, engine='python')
+                
+                # Remove coordinate columns (coordinates not needed)
+                coordinate_cols = ['row', 'col']
+                spectral_cols = [col for col in df.columns if col not in coordinate_cols]
+                
+                # Get just the spectral data (pixels × wavelengths)
+                spectral_data = df[spectral_cols]
+                
+                # TRANSPOSE: wavelengths become rows, pixels become columns
+                transposed_data = spectral_data.T
+                
+                # Use ACTUAL camera wavelengths for raw data (with buffer bands)
+                raw_wavelengths = wavelength_ranges['raw']
+                num_spectral_cols = min(len(spectral_data.columns), len(raw_wavelengths))
+                wavelength_labels = [f"{w:.4f}nm" for w in raw_wavelengths[:num_spectral_cols]]
+                
+                # Create all pixel columns at once
+                pixel_cols = {}
+                for i, pixel_data in enumerate(transposed_data.columns):
+                    pixel_cols[f'Bloom_Pixels_{i}'] = transposed_data.iloc[:num_spectral_cols, i].values
+                
+                # Create result dataframe with ACTUAL wavelengths
+                result_df = pd.DataFrame({
+                    'Wavelengths': wavelength_labels,
+                    **pixel_cols  
+                })
+                
+                print(f"   Using {len(wavelength_labels)} calibrated wavelengths: {raw_wavelengths[0]:.1f}-{raw_wavelengths[-1]:.1f}nm")
+                
+                # SPECIALIZED NAMING - SAME AS HYPERSPEC_PIPELINE12
+                file_stem = csv_file.stem if csv_file.stem else csv_file.name.replace('.csv', '')
+
+                # FIXED: Remove _reduced tags before adding _raw
+                file_stem = file_stem.replace('_reduced', '')           # Remove _reduced
+                file_name = file_stem + '_raw'                          # Add _raw
+
+                file_name = self.clean_file_name(file_name)
+                
+                genus_species = self.parse_filename_for_directory(file_name)
+                
+                # Create directory
+                genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                genus_species_dir.mkdir(parents=True, exist_ok=True)
+                
+                # Save CSV with clean naming
+                output_file_name = f"{file_name}.csv" 
+                output_file_path = genus_species_dir / output_file_name
+                
+                if self.optimized_csv_write(result_df, output_file_path, skip_existing=not self.config.get('force_reprocess', False)):
+                    print(f"💾 Saved pixel matrix CSV: {output_file_path}")
+                    print(f"   Format: {len(wavelength_labels)} wavelengths × {len(pixel_cols)} pixels")
+                    csv_was_written = True
+                else:
+                    csv_was_written = False
+                
+                main_data_df.append(result_df)
+
+                # CREATE SUMMARY FILE - TRANSPOSED FORMAT WITH MULTIPLE TABS (SAME AS HYPERSPEC_PIPELINE12)
+                pixel_cols = [col for col in result_df.columns if col.startswith('Bloom_Pixels_') and not col.endswith(('_Mean', '_Std', '_Min', '_Max'))]
+                pixel_data = result_df[pixel_cols]
+
+                # Calculate all statistics
+                mean_values = pixel_data.mean(axis=1)
+                std_values = pixel_data.std(axis=1)
+                min_values = pixel_data.min(axis=1)
+                max_values = pixel_data.max(axis=1)
+
+                clean_sample_name = file_name.replace('_raw', '') 
+
+                # Create base metadata using SPECIALIZED NAMING
+                components = self.parse_sample_components(clean_sample_name)
+                base_data = {
+                    'Processing_Level': 'Raw',
+                    'Genus': components['Genus'],
+                    'Species': components['Species'], 
+                    'Strain_ID': components['Strain_ID'],
+                    'Class': components['Class'],
+                    'Habitat': components['Habitat'],
+                    'Date': components['Date'],
+                    'Replicate': components['Replicate'],
+                    'Concentration': components['Concentration'],
+                    'ROI_Number': components['ROI_Number']
+                }
+
+                # Create separate dataframes for each statistic - TRANSPOSED FORMAT
+                summary_tabs = {}
+
+                # Mean tab
+                mean_data = base_data.copy()
+                for i, wavelength in enumerate(result_df['Wavelengths']):
+                    mean_data[wavelength] = mean_values.iloc[i]
+                summary_tabs['Mean'] = pd.DataFrame([mean_data])
+
+                # Std tab
+                std_data = base_data.copy()
+                for i, wavelength in enumerate(result_df['Wavelengths']):
+                    std_data[wavelength] = std_values.iloc[i]
+                summary_tabs['Std'] = pd.DataFrame([std_data])
+
+                # Min tab
+                min_data = base_data.copy()
+                for i, wavelength in enumerate(result_df['Wavelengths']):
+                    min_data[wavelength] = min_values.iloc[i]
+                summary_tabs['Min'] = pd.DataFrame([min_data])
+
+                # Max tab
+                max_data = base_data.copy()
+                for i, wavelength in enumerate(result_df['Wavelengths']):
+                    max_data[wavelength] = max_values.iloc[i]
+                summary_tabs['Max'] = pd.DataFrame([max_data])
+
+                # Save all tabs to one Excel file
+                summary_file_name = f"{file_name}_summary.xlsx"
+                summary_file_path = genus_species_dir / summary_file_name
+
+                with pd.ExcelWriter(summary_file_path, engine='openpyxl') as writer:
+                    for tab_name, tab_df in summary_tabs.items():
+                        tab_df.to_excel(writer, sheet_name=tab_name, index=False)
+
+                print(f"💾 Saved raw summary with 4 tabs: {summary_file_path}")
+                
+                # FIGURE GENERATION - SAME AS HYPERSPEC_PIPELINE12
+                if csv_was_written and not self.config.get('skip_figures', False):
+                    figures_dir = genus_species_dir / "Figures"
+                    figures_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    # Calculate statistics for figure generation
+                    pixel_cols = [col for col in result_df.columns if col.startswith('Bloom_Pixels_')]
+                    pixel_data = result_df[pixel_cols]
+                    
+                    # Create stats dataframe for figure
+                    stats_df = result_df[['Wavelengths']].copy()
+                    stats_df['Bloom_Pixels_Mean'] = pixel_data.mean(axis=1)
+                    stats_df['Bloom_Pixels_Std'] = pixel_data.std(axis=1)
+                    
+                    self.create_spectral_figure(stats_df, file_name, 'Raw Data', figures_dir)
+
+            except Exception as e:
+                print(f"❌ Error processing {csv_file}: {e}")
+                continue
+        
+        return main_data_df, []
+
+    def parse_sample_components(self, sample_name):
+        """Parse sample name into components with date/replicate extraction and ROI handling"""
+        # Remove processing level suffixes FIRST for parsing
+        clean_name = sample_name
+        for suffix in ['_raw', '_smoothed', '_normalized', '_der1', '_der2']:
+            clean_name = clean_name.replace(suffix, '')
+        
+        # Remove unwanted terms that might appear in column headers
+        clean_name = clean_name.replace('_reduced_spectral', '').replace('_spectral', '').replace('_reduced', '')
+        
+        # Check for ROI pattern and extract ROI number
+        roi_number = None
+        roi_match = re.search(r'_ROI_(\d+)', clean_name)
+        if roi_match:
+            roi_number = int(roi_match.group(1))
+            # Remove ROI part from name for normal parsing
+            clean_name = re.sub(r'_ROI_\d+', '', clean_name)
+        
+        parts = clean_name.split('_')
+        
+        # Helper function to extract date, replicate, and concentration
+        def extract_date_replicate_concentration(parts_list):
+            date_found = None
+            replicate_found = None
+            concentration_found = None
+            remaining_parts = []
+            
+            import re
+            
+            for part in parts_list:
+                # Check if this part looks like a date (8 digits)
+                if re.match(r'^\d{8}$', part):
+                    # Convert MMDDYYYY to MM/DD/YYYY format
+                    if len(part) == 8:
+                        date_found = f"{part[:2]}/{part[2:4]}/{part[4:]}"
+                    continue
+                
+                # Check if this part is a single digit (replicate)
+                if re.match(r'^\d{1,2}$', part):
+                    replicate_found = part
+                    continue
+                
+                # Check if this part contains concentration info (like 25pct, 50pct, 75pct or 25%, 50%, 75%)
+                if re.match(r'^\d+pct$', part.lower()) or re.match(r'^\d+%$', part):
+                    concentration_found = part.replace('pct', '%')  # Convert pct to % if needed
+                    continue
+                    
+                # Keep other parts for genus/species/strain/class/habitat
+                remaining_parts.append(part)
+            
+            return date_found, replicate_found, concentration_found, remaining_parts
+        
+        # Extract date, replicate, and concentration from parts
+        date_extracted, replicate_extracted, concentration_extracted, filtered_parts = extract_date_replicate_concentration(parts)
+        
+        # Initialize components with cleaned data
+        components = {
+            'Genus': filtered_parts[0] if len(filtered_parts) > 0 else '',
+            'Species': filtered_parts[1] if len(filtered_parts) > 1 else '',
+            'Strain_ID': filtered_parts[2] if len(filtered_parts) > 2 else '',
+            'Class': filtered_parts[3] if len(filtered_parts) > 3 else '',
+            'Habitat': filtered_parts[4] if len(filtered_parts) > 4 else '',
+            'Date': date_extracted or '',
+            'Replicate': replicate_extracted or '',
+            'Concentration': concentration_extracted or '',  # Use extracted concentration
+            'ROI_Number': roi_number if roi_number is not None else ''
+        }
+        
+        # Special handling for Water and Reference samples
+        if len(filtered_parts) > 0:
+            first_part = filtered_parts[0].lower()
+            
+            if first_part == 'water':
+                components.update({
+                    'Genus': 'Water',
+                    'Species': '',
+                    'Strain_ID': '',
+                    'Class': '',
+                    'Habitat': 'Control',
+                    'Concentration': ''
+                })
+            elif first_part == 'reference':
+                components.update({
+                    'Genus': 'Reference',
+                    'Species': '',
+                    'Strain_ID': '',
+                    'Class': '',
+                    'Habitat': 'Standard',
+                    'Concentration': ''
+                })
+        
+        return components
+
+    def clean_file_name(self, filename):
+        """Clean filename for consistent naming - SAME AS HYPERSPEC_PIPELINE12"""
+        # Handle None or empty filename
+        if not filename:
+            return 'Unknown'
+        
+        # Convert to string if not already
+        filename = str(filename)
+        
+        # Remove file extension if present
+        clean_name = filename.replace('.csv', '')
+        
+        # Remove processing-level terms
+        clean_name = clean_name.replace('_reduced_spectral', '').replace('_spectral', '').replace('_reduced', '')
+        
+        # Replace problematic characters
+        clean_name = re.sub(r'[<>:"/\\|?*]', '_', clean_name)
+        
+        # Remove multiple underscores
+        clean_name = re.sub(r'_+', '_', clean_name)
+        
+        # Remove leading/trailing underscores
+        clean_name = clean_name.strip('_')
+        
+        return clean_name if clean_name else 'Unknown'
+
+    def parse_filename_for_directory(self, filename):
+        """Parse filename to create genus_species directory structure with special handling for Water and Reference"""
+        # Remove common suffixes
+        clean_name = filename.replace('_reduced_spectral', '').replace('_spectral', '').replace('_reduced', '')
+        
+        # Split by underscores
+        parts = clean_name.split('_')
+        
+        # Special handling for Water and Reference files
+        if len(parts) >= 1:
+            first_part = parts[0].lower()
+            
+            # If it starts with "water" (like Water_04292025_1), put it in "Water" folder
+            if first_part == 'water':
+                return 'Water'
+            
+            # If it starts with "reference" (like Reference_04292025_1), put it in "Reference" folder
+            if first_part == 'reference':
+                return 'Reference'
+        
+        # Handle normal organism files
+        if len(parts) >= 2:
+            # Check if first part looks like a genus (starts with capital letter)
+            if parts[0][0].isupper():
+                # Pattern: Genus_species_... or Genus_sp_...
+                if len(parts) >= 2:
+                    genus = parts[0]
+                    species = parts[1]
+                    return f"{genus}_{species}"
+            else:
+                # Pattern might be other controls, etc.
+                return parts[0].capitalize()
+        
+        # Fallback: use first part or 'Unknown'
+        return parts[0].capitalize() if parts else 'Unknown'
+
+    def optimized_csv_write(self, df, file_path, skip_existing=True):
+        """Optimized CSV writing with skip logic"""
+        if skip_existing and file_path.exists() and not self.config.get('force_reprocess', False):
+            print(f"⏭️  Skipping existing file: {file_path.name}")
+            return False  # ← Change this to False when skipping!
+            
+        try:
+            # Use optimized parameters for faster CSV writing
+            df.to_csv(file_path, 
+                    index=False, 
+                    chunksize=self.config.get('csv_chunksize', 20000),
+                    compression=None)  # No compression for speed
+            return True
+        except Exception as e:
+            print(f"❌ Error writing CSV {file_path}: {e}")
+            return False
+
+    def process_dataframe_smoothed(self, df, file_name, genus_species_dir):
+        """Apply center band weighted rolling mean smoothing and REMOVE 1 BAND FROM EACH END"""
+        try:
+            print(f"� Starting smoothing for {file_name}")
+            
+            wavelength_ranges = self.get_wavelength_ranges_for_processing()
+            
+            # Check if this is ROI summary data (has wavelength columns) or pixel matrix data
+            wavelength_cols = [col for col in df.columns if col.endswith('nm')]
+            pixel_cols = [col for col in df.columns if col.startswith('Bloom_Pixels_') and not col.endswith(('_Mean', '_Std', '_Min', '_Max'))]
+            
+            if len(wavelength_cols) > 0:
+                # ROI SUMMARY DATA - spectral values are in wavelength columns
+                print(f"   Processing ROI summary data with {len(wavelength_cols)} wavelength columns")
+                
+                # Get the spectral values from the first row (should only be one row)
+                spectral_values = df[wavelength_cols].iloc[0].values
+                
+                # Apply smoothing directly to the spectral values
+                weights = np.array([0.2, 0.6, 0.2])
+                smoothed_values = np.convolve(spectral_values, weights, mode='same')
+                smoothed_values[0] = spectral_values[0]  # Keep first value unchanged
+                smoothed_values[-1] = spectral_values[-1]  # Keep last value unchanged
+                
+                # Create smoothed dataframe in the same format as input
+                smoothed_df = df.copy()
+                for i, col in enumerate(wavelength_cols):
+                    smoothed_df[col] = smoothed_values[i]
+                
+                # Update Processing_Level to Smoothed
+                if 'Processing_Level' in smoothed_df.columns:
+                    smoothed_df['Processing_Level'] = 'Smoothed'
+                
+                print(f"   ✅ Applied smoothing to ROI mean spectrum")
+                return smoothed_df
+                
+            elif len(pixel_cols) > 0:
+                # PIXEL MATRIX DATA - normal processing
+                print(f"   Found {len(pixel_cols)} pixel columns")
+                
+                wavelengths = df['Wavelengths']
+                wavelengths_numeric = pd.to_numeric(wavelengths.str.replace('nm', ''), errors='coerce')
+                
+                # Define weights: [0.2, 0.6, 0.2] for 3-point rolling mean
+                weights = np.array([0.2, 0.6, 0.2])
+                
+                # Apply weighted rolling mean to each pixel column
+                smoothed_pixels = {}
+                for col in pixel_cols:
+                    pixel_values = df[col].values
+                    smoothed_values = np.convolve(pixel_values, weights, mode='same')
+                    
+                    # Handle edge cases (first and last points)
+                    smoothed_values[0] = pixel_values[0]  # Keep first value unchanged
+                    smoothed_values[-1] = pixel_values[-1]  # Keep last value unchanged
+                    
+                    smoothed_pixels[col] = smoothed_values
+            else:
+                print(f"   ❌ No wavelength or pixel columns found in {file_name}")
+                print(f"   Available columns: {list(df.columns)}")
+                return None
+            
+            # REMOVE 1 BAND FROM EACH END (progressive buffer removal)
+            smoothed_wavelengths = wavelength_ranges['smoothed']  # This is now 397-803nm
+            
+            # Find indices that match smoothed wavelengths (within tolerance)
+            smoothed_indices = []
+            smoothed_labels = []
+            
+            for smooth_wl in smoothed_wavelengths:
+                # Find closest wavelength
+                closest_idx = np.argmin(np.abs(wavelengths_numeric - smooth_wl))
+                if np.abs(wavelengths_numeric.iloc[closest_idx] - smooth_wl) < 1.0:  # Within 1nm tolerance
+                    smoothed_indices.append(closest_idx)
+                    smoothed_labels.append(f"{smooth_wl:.4f}nm")
+            
+            # Filter wavelengths and pixel data to SMOOTHED range (1 band removed from each end)
+            filtered_pixels = {}
+            for col in pixel_cols:
+                filtered_pixels[col] = [smoothed_pixels[col][i] for i in smoothed_indices]
+            
+            # Create result dataframe with SMOOTHED wavelengths (1 band removed from each end)
+            smoothed_df = pd.DataFrame({
+                'Wavelengths': smoothed_labels,
+                **{col: vals for col, vals in filtered_pixels.items()}
+            })
+            
+            print(f"📊 Smoothed data (1 band removed from each end): {len(smoothed_labels)} wavelengths")
+            print(f"   Smoothed range: {smoothed_wavelengths[0]:.1f}-{smoothed_wavelengths[-1]:.1f}nm")
+            
+            # Save the pixel matrix with SMOOTHED wavelengths
+            output_file_name = f"{file_name.replace('_raw', '_smoothed')}.csv"
+            output_file_path = genus_species_dir / output_file_name
+            
+            if self.optimized_csv_write(smoothed_df, output_file_path, skip_existing=not self.config.get('force_reprocess', False)):
+                print(f"💾 Saved smoothed pixel matrix: {output_file_path}")
+                print(f"   Format: {len(smoothed_labels)} wavelengths × {len(pixel_cols)} pixels")
+                csv_was_written = True
+            else:
+                csv_was_written = False
+            
+            # CREATE SUMMARY FILE - TRANSPOSED FORMAT WITH MULTIPLE TABS
+            # For summary, use only TARGET range (400-800nm) for cleaner output
+            target_wavelengths = wavelength_ranges['smoothed']  # ADD THIS LINE - use smoothed range for target
+            target_indices = []
+            target_labels_for_summary = []
+            
+            for target_wl in target_wavelengths:
+                # Find closest wavelength in our smoothed data
+                smoothed_wavelengths_numeric = pd.to_numeric(pd.Series(smoothed_labels).str.replace('nm', ''), errors='coerce')
+                closest_idx = np.argmin(np.abs(smoothed_wavelengths_numeric - target_wl))
+                if np.abs(smoothed_wavelengths_numeric.iloc[closest_idx] - target_wl) < 1.0:
+                    target_indices.append(closest_idx)
+                    target_labels_for_summary.append(smoothed_labels[closest_idx])
+            
+            # Calculate statistics using only target range for summary
+            target_pixel_data = {}
+            for col in pixel_cols:
+                target_pixel_data[col] = [filtered_pixels[col][i] for i in target_indices]
+            
+            target_pixel_df = pd.DataFrame(target_pixel_data)
+            mean_values = target_pixel_df.mean(axis=1)
+            std_values = target_pixel_df.std(axis=1)
+            min_values = target_pixel_df.min(axis=1)
+            max_values = target_pixel_df.max(axis=1)
+
+            clean_sample_name = file_name.replace('_smoothed', '') 
+
+            # Create base metadata
+            components = self.parse_sample_components(clean_sample_name)
+            base_data = {
+                'Processing_Level': 'Smoothed',
+                'Genus': components['Genus'],
+                'Species': components['Species'], 
+                'Strain_ID': components['Strain_ID'],
+                'Class': components['Class'],
+                'Habitat': components['Habitat'],
+                'Date': components['Date'],
+                'Replicate': components['Replicate'],
+                'Concentration': components['Concentration'],
+                'ROI_Number': components['ROI_Number']
+            }
+
+            # Create separate dataframes for each statistic using TARGET range
+            summary_tabs = {}
+
+            # Mean, Std, Min, Max tabs
+            for stat_name, stat_values in [('Mean', mean_values), ('Std', std_values), ('Min', min_values), ('Max', max_values)]:
+                stat_data = base_data.copy()
+                for i, wavelength in enumerate(target_labels_for_summary):
+                    stat_data[wavelength] = stat_values.iloc[i]
+                summary_tabs[stat_name] = pd.DataFrame([stat_data])
+
+            # Save all tabs
+            summary_file_name = f"{file_name.replace('_raw', '_smoothed')}_summary.xlsx"
+            summary_file_path = genus_species_dir / summary_file_name
+
+            with pd.ExcelWriter(summary_file_path, engine='openpyxl') as writer:
+                for tab_name, tab_df in summary_tabs.items():
+                    tab_df.to_excel(writer, sheet_name=tab_name, index=False)
+
+            print(f"💾 Saved smoothed summary with 4 tabs: {summary_file_path}")
+
+            # Generate figure using TARGET range for cleaner visualization
+            if csv_was_written and not self.config.get('skip_figures', False):
+                figures_dir = genus_species_dir / "Figures"
+                figures_dir.mkdir(parents=True, exist_ok=True)
+                
+                # Create figure dataframe with target range only
+                temp_stats_df = pd.DataFrame({
+                    'Wavelengths': target_labels_for_summary,
+                    'Bloom_Pixels_Mean': mean_values,
+                    'Bloom_Pixels_Std': std_values
+                })
+                
+                self.create_spectral_figure(temp_stats_df, file_name.replace('_raw', '_smoothed'), 'Smoothed Data', figures_dir)
+            
+            print(f"✅ Smoothing completed for {file_name}")
+            return smoothed_df  # Return the FULL smoothed dataframe with buffer bands
+            
+        except Exception as e:
+            print(f"❌ Error in smoothing {file_name}: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+
+    def process_dataframe_normalized(self, df, file_name, genus_species_dir):
+        """Apply normalization to max between 700-730nm and save ONLY pixel matrix"""
+        try:
+            wavelength_ranges = self.get_wavelength_ranges_for_processing()
+            
+            # Get wavelengths and pixel columns
+            wavelengths = df['Wavelengths']
+            pixel_cols = [col for col in df.columns if col.startswith('Bloom_Pixels_') and not col.endswith(('_Mean', '_Std', '_Min', '_Max'))]
+            
+            # Convert wavelengths to numeric for filtering
+            wavelengths_numeric = pd.to_numeric(wavelengths.str.replace('nm', ''), errors='coerce')
+            
+            # Find indices for 700-730nm range
+            norm_range_mask = (wavelengths_numeric >= 700) & (wavelengths_numeric <= 730)
+            norm_indices = wavelengths_numeric[norm_range_mask].index
+            
+            # Apply normalization to each pixel column
+            normalized_pixels = {}
+            for col in pixel_cols:
+                pixel_values = df[col].values
+                
+                # Find max value in 700-730nm range for this pixel
+                max_val_in_range = np.max(pixel_values[norm_indices])
+                
+                # Normalize by dividing by the max in 700-730nm range
+                if max_val_in_range != 0:
+                    normalized_pixels[col] = pixel_values / max_val_in_range
+                else:
+                    normalized_pixels[col] = pixel_values  # Keep original if max is 0
+            
+            # KEEP BUFFER WAVELENGTHS for derivative calculations (same as smoothed)
+            buffer_wavelengths = wavelength_ranges['raw']  # Keep buffer bands
+            target_wavelengths = wavelength_ranges['normalized']  # For summary only
+            
+            # Use existing wavelengths from smoothed data (which already has buffer bands)
+            existing_wavelengths = wavelengths.values
+            
+            # Create result dataframe with BUFFER wavelengths (same as input)
+            normalized_df = pd.DataFrame({
+                'Wavelengths': existing_wavelengths,
+                **{col: vals for col, vals in normalized_pixels.items()}
+            })
+            
+            print(f"📊 Normalized data with buffer bands: {len(existing_wavelengths)} wavelengths")
+            print(f"   Buffer range: {wavelengths_numeric.iloc[0]:.1f}-{wavelengths_numeric.iloc[-1]:.1f}nm")
+            
+            # Save the pixel matrix with BUFFER wavelengths
+            output_file_name = f"{file_name.replace('_smoothed', '_normalized')}.csv"
+            output_file_path = genus_species_dir / output_file_name
+            
+            if self.optimized_csv_write(normalized_df, output_file_path, skip_existing=not self.config.get('force_reprocess', False)):
+                print(f"💾 Saved normalized pixel matrix: {output_file_path}")
+                print(f"   Format: {len(existing_wavelengths)} wavelengths × {len(pixel_cols)} pixels")
+                csv_was_written = True
+            else:
+                csv_was_written = False
+            
+            # CREATE SUMMARY FILE - Use TARGET range for cleaner output
+            target_indices = []
+            target_labels_for_summary = []
+            
+            for target_wl in target_wavelengths:
+                # Find closest wavelength in our normalized data
+                closest_idx = np.argmin(np.abs(wavelengths_numeric - target_wl))
+                if np.abs(wavelengths_numeric.iloc[closest_idx] - target_wl) < 1.0:
+                    target_indices.append(closest_idx)
+                    target_labels_for_summary.append(existing_wavelengths[closest_idx])
+            
+            # Calculate statistics using only target range for summary
+            target_pixel_data = {}
+            for col in pixel_cols:
+                target_pixel_data[col] = [normalized_pixels[col][i] for i in target_indices]
+            
+            target_pixel_df = pd.DataFrame(target_pixel_data)
+            mean_values = target_pixel_df.mean(axis=1)
+            std_values = target_pixel_df.std(axis=1)
+            min_values = target_pixel_df.min(axis=1)
+            max_values = target_pixel_df.max(axis=1)
+
+            clean_sample_name = file_name.replace('_normalized', '') 
+
+            # Create base metadata
+            components = self.parse_sample_components(clean_sample_name)
+            base_data = {
+                'Processing_Level': 'Normalized',
+                'Genus': components['Genus'],
+                'Species': components['Species'], 
+                'Strain_ID': components['Strain_ID'],
+                'Class': components['Class'],
+                'Habitat': components['Habitat'],
+                'Date': components['Date'],
+                'Replicate': components['Replicate'],
+                'Concentration': components['Concentration'],
+                'ROI_Number': components['ROI_Number']
+            }
+
+            # Create separate dataframes for each statistic using TARGET range
+            summary_tabs = {}
+
+            # Mean, Std, Min, Max tabs
+            for stat_name, stat_values in [('Mean', mean_values), ('Std', std_values), ('Min', min_values), ('Max', max_values)]:
+                stat_data = base_data.copy()
+                for i, wavelength in enumerate(target_labels_for_summary):
+                    stat_data[wavelength] = stat_values.iloc[i]
+                summary_tabs[stat_name] = pd.DataFrame([stat_data])
+
+            # Save all tabs
+            summary_file_name = f"{file_name.replace('_smoothed', '_normalized')}_summary.xlsx"
+            summary_file_path = genus_species_dir / summary_file_name
+
+            with pd.ExcelWriter(summary_file_path, engine='openpyxl') as writer:
+                for tab_name, tab_df in summary_tabs.items():
+                    tab_df.to_excel(writer, sheet_name=tab_name, index=False)
+
+            print(f"💾 Saved normalized summary with 4 tabs: {summary_file_path}")
+
+            # Generate figure using TARGET range for cleaner visualization
+            if csv_was_written and not self.config.get('skip_figures', False):
+                figures_dir = genus_species_dir / "Figures"
+                figures_dir.mkdir(parents=True, exist_ok=True)
+                
+                # Create figure dataframe with target range only
+                temp_stats_df = pd.DataFrame({
+                    'Wavelengths': target_labels_for_summary,
+                    'Bloom_Pixels_Mean': mean_values,
+                    'Bloom_Pixels_Std': std_values
+                })
+                
+                self.create_spectral_figure(temp_stats_df, file_name.replace('_smoothed', '_normalized'), 'Normalized Data', figures_dir)
+            
+            return normalized_df  # Return the FULL normalized dataframe with buffer bands
+            
+        except Exception as e:
+            print(f"❌ Error in normalization {file_name}: {e}")
+            return None
+
+    def process_dataframe_der1(self, df, file_name, genus_species_dir):
+        """Calculate 1st derivative from normalized data - slope between adjacent wavelengths"""
+        try:
+            wavelength_ranges = self.get_wavelength_ranges_for_processing()
+            
+            # Get wavelengths and pixel columns from NORMALIZED data
+            wavelengths = df['Wavelengths']
+            pixel_cols = [col for col in df.columns if col.startswith('Bloom_Pixels_') and not col.endswith(('_Mean', '_Std', '_Min', '_Max'))]
+            
+            # Calculate mean intensity across all pixels at each wavelength FROM NORMALIZED DATA
+            pixel_data = df[pixel_cols]
+            mean_intensity = pixel_data.mean(axis=1).values
+            
+            # Convert wavelengths to numeric for calculation
+            wavelengths_numeric = pd.to_numeric(wavelengths.str.replace('nm', ''), errors='coerce')
+            
+            print(f"Calculating 1st derivative:")
+            print(f"  Wavelength range: {wavelengths_numeric.iloc[0]:.1f} - {wavelengths_numeric.iloc[-1]:.1f} nm")
+            print(f"  Intensity range: {np.min(mean_intensity):.6f} - {np.max(mean_intensity):.6f}")
+            
+            # Calculate 1st derivative: slope = (y2-y1)/(x2-x1) between adjacent points
+            # where x = wavelength (nm), y = normalized intensity
+            der1_values = []
+            der1_wavelengths = []
+            
+            for i in range(len(mean_intensity) - 1):
+                # Calculate slope between point i and i+1
+                dy = mean_intensity[i+1] - mean_intensity[i]  # Change in intensity
+                dx = wavelengths_numeric.iloc[i+1] - wavelengths_numeric.iloc[i]  # Change in wavelength (nm)
+                
+                if dx != 0:
+                    slope = dy / dx  # Units: intensity/nm
+                    der1_values.append(slope)
+                    # Use midpoint wavelength
+                    mid_wavelength = (wavelengths_numeric.iloc[i] + wavelengths_numeric.iloc[i+1]) / 2
+                    der1_wavelengths.append(mid_wavelength)
+            
+            # Convert to numpy arrays - NO SCALING
+            der1_values = np.array(der1_values)
+            der1_wavelengths = np.array(der1_wavelengths)
+            
+            print(f"  1st derivative range: {np.min(der1_values):.8f} - {np.max(der1_values):.8f} intensity/nm")
+            
+            # Create wavelength labels
+            der1_wavelength_labels = [f"{w:.4f}nm" for w in der1_wavelengths]
+            
+            print(f"📊 1st derivative calculated: {len(der1_wavelength_labels)} points")
+            print(f"   Range: {der1_wavelengths[0]:.1f}-{der1_wavelengths[-1]:.1f}nm")
+            
+            # Create result dataframe
+            der1_df = pd.DataFrame({
+                'Wavelengths': der1_wavelength_labels,
+                'Bloom_Pixels_Mean': der1_values
+            })
+            
+            # Save the derivative data
+            output_file_name = f"{file_name.replace('_normalized', '_der1')}.csv"
+            output_file_path = genus_species_dir / output_file_name
+            
+            if self.optimized_csv_write(der1_df, output_file_path, skip_existing=not self.config.get('force_reprocess', False)):
+                print(f"💾 Saved 1st derivative: {output_file_path}")
+                csv_was_written = True
+            else:
+                csv_was_written = False
+            
+            clean_sample_name = file_name.replace('_der1', '') 
+
+            # CREATE SUMMARY FILE - Only Mean tab for derivatives
+            components = self.parse_sample_components(clean_sample_name)
+            base_data = {
+                'Processing_Level': '1st_Derivative',
+                'Genus': components['Genus'],
+                'Species': components['Species'], 
+                'Strain_ID': components['Strain_ID'],
+                'Class': components['Class'],
+                'Habitat': components['Habitat'],
+                'Date': components['Date'],
+                'Replicate': components['Replicate'],
+                'Concentration': components['Concentration'],
+                'ROI_Number': components['ROI_Number']
+            }
+
+            # Create only Mean tab for derivatives
+            summary_tabs = {}
+            mean_data = base_data.copy()
+            for i, wavelength in enumerate(der1_df['Wavelengths']):
+                mean_data[wavelength] = der1_df['Bloom_Pixels_Mean'].iloc[i]
+            summary_tabs['Mean'] = pd.DataFrame([mean_data])
+
+            # Save only Mean tab
+            summary_file_name = f"{file_name.replace('_normalized', '_der1')}_summary.xlsx"
+            summary_file_path = genus_species_dir / summary_file_name
+
+            with pd.ExcelWriter(summary_file_path, engine='openpyxl') as writer:
+                for tab_name, tab_df in summary_tabs.items():
+                    tab_df.to_excel(writer, sheet_name=tab_name, index=False)
+
+            print(f"💾 Saved 1st derivative summary with 1 tab: {summary_file_path}")
+            
+            # Generate figure
+            if csv_was_written and not self.config.get('skip_figures', False):
+                figures_dir = genus_species_dir / "Figures"
+                figures_dir.mkdir(parents=True, exist_ok=True)
+                self.create_spectral_figure(der1_df, file_name.replace('_normalized', '_der1'), '1st Derivative', figures_dir)
+
+            return der1_df
+            
+        except Exception as e:
+            print(f"❌ Error in 1st derivative {file_name}: {e}")
+            return None
+
+    def process_dataframe_der2(self, df, file_name, genus_species_dir):
+        """Calculate 2nd derivative from 1st derivative data - slope of the slopes"""
+        try:
+            # Get wavelengths and mean from 1st derivative data
+            wavelengths = df['Wavelengths']
+            der1_values = df['Bloom_Pixels_Mean'].values
+            
+            # Convert wavelengths to numeric for calculation
+            wavelengths_numeric = pd.to_numeric(wavelengths.str.replace('nm', ''), errors='coerce')
+            
+            print(f"Calculating 2nd derivative:")
+            print(f"  1st der wavelength range: {wavelengths_numeric.iloc[0]:.1f} - {wavelengths_numeric.iloc[-1]:.1f} nm")
+            print(f"  1st der value range: {np.min(der1_values):.8f} - {np.max(der1_values):.8f} intensity/nm")
+            
+            # Calculate 2nd derivative: slope of the 1st derivative
+            # Units: (intensity/nm)/nm = intensity/nm²
+            der2_values = []
+            der2_wavelengths = []
+            
+            for i in range(len(der1_values) - 1):
+                # Calculate slope between 1st derivative point i and i+1
+                dy = der1_values[i+1] - der1_values[i]  # Change in 1st derivative (intensity/nm)
+                dx = wavelengths_numeric.iloc[i+1] - wavelengths_numeric.iloc[i]  # Change in wavelength (nm)
+                
+                if dx != 0:
+                    slope = dy / dx  # Units: (intensity/nm)/nm = intensity/nm²
+                    der2_values.append(slope)
+                    # Use midpoint wavelength
+                    mid_wavelength = (wavelengths_numeric.iloc[i] + wavelengths_numeric.iloc[i+1]) / 2
+                    der2_wavelengths.append(mid_wavelength)
+            
+            # Convert to numpy arrays - NO SCALING
+            der2_values = np.array(der2_values)
+            der2_wavelengths = np.array(der2_wavelengths)
+            
+            print(f"  2nd derivative range: {np.min(der2_values):.10f} - {np.max(der2_values):.10f} intensity/nm²")
+            
+            # Create wavelength labels
+            der2_wavelength_labels = [f"{w:.4f}nm" for w in der2_wavelengths]
+            
+            print(f"📊 2nd derivative calculated: {len(der2_wavelength_labels)} points")
+            print(f"   Range: {der2_wavelengths[0]:.1f}-{der2_wavelengths[-1]:.1f}nm")
+            
+            # Verify wavelength range is smaller than 1st derivative
+            if len(der2_wavelengths) > 0 and len(wavelengths_numeric) > 0:
+                print(f"   1st der range: {wavelengths_numeric.iloc[0]:.1f}-{wavelengths_numeric.iloc[-1]:.1f}nm")
+                print(f"   2nd der range: {der2_wavelengths[0]:.1f}-{der2_wavelengths[-1]:.1f}nm")
+            
+            # Create result dataframe
+            der2_df = pd.DataFrame({
+                'Wavelengths': der2_wavelength_labels,
+                'Bloom_Pixels_Mean': der2_values
+            })
+            
+            # Save the derivative data
+            output_file_name = f"{file_name.replace('_der1', '_der2')}.csv"
+            output_file_path = genus_species_dir / output_file_name
+            
+            if self.optimized_csv_write(der2_df, output_file_path, skip_existing=not self.config.get('force_reprocess', False)):
+                print(f"💾 Saved 2nd derivative: {output_file_path}")
+                csv_was_written = True
+            else:
+                csv_was_written = False
+            
+            clean_sample_name = file_name.replace('_raw', '') 
+
+            # CREATE SUMMARY FILE - Only Mean tab for derivatives
+            components = self.parse_sample_components(clean_sample_name)
+            base_data = {
+                'Processing_Level': '2nd_Derivative',
+                'Genus': components['Genus'],
+                'Species': components['Species'], 
+                'Strain_ID': components['Strain_ID'],
+                'Class': components['Class'],
+                'Habitat': components['Habitat'],
+                'Date': components['Date'],
+                'Replicate': components['Replicate'],
+                'Concentration': components['Concentration'],
+                'ROI_Number': components['ROI_Number']
+            }
+
+            # Create only Mean tab for derivatives
+            summary_tabs = {}
+            mean_data = base_data.copy()
+            for i, wavelength in enumerate(der2_df['Wavelengths']):
+                mean_data[wavelength] = der2_df['Bloom_Pixels_Mean'].iloc[i]
+            summary_tabs['Mean'] = pd.DataFrame([mean_data])
+
+            # Save only Mean tab
+            summary_file_name = f"{file_name.replace('_der1', '_der2')}_summary.xlsx"
+            summary_file_path = genus_species_dir / summary_file_name
+
+            with pd.ExcelWriter(summary_file_path, engine='openpyxl') as writer:
+                for tab_name, tab_df in summary_tabs.items():
+                    tab_df.to_excel(writer, sheet_name=tab_name, index=False)
+
+            print(f"💾 Saved 2nd derivative summary with 1 tab: {summary_file_path}")
+            
+            # Generate figure
+            if csv_was_written and not self.config.get('skip_figures', False):
+                figures_dir = genus_species_dir / "Figures"
+                figures_dir.mkdir(parents=True, exist_ok=True)
+                self.create_spectral_figure(der2_df, file_name.replace('_der1', '_der2'), '2nd Derivative', figures_dir)
+
+            return der2_df
+            
+        except Exception as e:
+            print(f"❌ Error in 2nd derivative {file_name}: {e}")
+            return None
+
+    def create_spectral_figure(self, df, file_name, processing_level, data_dir):
+        """Create spectral profile figure with processing level label"""
+        try:
+            import matplotlib
+            matplotlib.use('Agg')
+            import matplotlib.pyplot as plt
+            
+            figure_file_name = f"{file_name}.png"
+            figure_path = data_dir / figure_file_name
+            
+            # FORCE DELETE existing figure if it exists
+            if figure_path.exists():
+                try:
+                    figure_path.unlink()  # Delete the existing file
+                    print(f"🗑️ Deleted existing figure: {figure_path.name}")
+                except Exception as e:
+                    print(f"⚠️ Could not delete existing figure: {e}")
+            
+            print(f"🎨 Creating figure: {figure_path.name}")
+            
+            plt.ioff()
+            fig, ax = plt.subplots(figsize=(10, 6))
+            
+            wavelengths_numeric = pd.to_numeric(df['Wavelengths'].str.replace('nm', ''), errors='coerce')
+            mean_vals = df['Bloom_Pixels_Mean']
+            
+            # Check if we have standard deviation data (for raw, smoothed, normalized)
+            if 'Bloom_Pixels_Std' in df.columns:
+                std_vals = df['Bloom_Pixels_Std']
+                # Plot mean ± 1 standard deviation
+                ax.fill_between(wavelengths_numeric, 
+                            mean_vals - std_vals, 
+                            mean_vals + std_vals,
+                            alpha=0.3, color='lightblue', label='±1 Std Dev')
+                ax.plot(wavelengths_numeric, mean_vals, 
+                        color='red', linewidth=2, label='Mean')
+                ax.legend()
+            else:
+                # For derivatives, just plot the mean line without error bars
+                ax.plot(wavelengths_numeric, mean_vals, 
+                        color='red', linewidth=2, label='Mean')
+                ax.legend()
+            
+            # Add horizontal line at y=0 for derivative figures
+            if 'Derivative' in processing_level:
+                ax.axhline(y=0, color='black', linestyle='--', alpha=0.7, linewidth=1, label='y=0')
+                # Update legend to include the y=0 line
+                handles, labels = ax.get_legend_handles_labels()
+                ax.legend(handles, labels)
+            
+            ax.set_xlabel('Wavelength (nm)')
+            ax.set_ylabel('Intensity')
+            ax.set_title(f'Spectral Profile: {file_name}\nProcessing Level: {processing_level}', fontsize=14)
+            ax.grid(True, alpha=0.3)
+            
+            # Set x-axis ticks
+            xtick_positions = wavelengths_numeric[::15]
+            ax.set_xticks(xtick_positions)
+            ax.tick_params(axis='x', rotation=45)
+            
+            # Force save with explicit overwrite
+            fig.savefig(figure_path, dpi=300, bbox_inches='tight')
+            plt.close(fig)
+            
+            # Verify the file was actually created/updated
+            if figure_path.exists():
+                print(f"✓ Saved figure: {figure_path}")
+            else:
+                print(f"❌ Failed to save figure: {figure_path}")
+            
+        except Exception as e:
+            print(f"⚠️ Warning: Could not create figure for {file_name}: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def collect_csv_files(self, parent_folder):
+        """Collect all CSV files from extraction directory"""
+        parent_path = Path(parent_folder)
+        
+        if not parent_path.exists():
+            print(f"Warning: Directory not found: {parent_folder}")
+            return []
+        
+        csv_files = []
+        for pattern in ['**/*.csv', '**/*.CSV']:
+            csv_files.extend(list(parent_path.glob(pattern)))
+        
+        unique_files = list(set(str(f.resolve()) for f in csv_files))
+        csv_files = [Path(f) for f in unique_files]
+        
+        print(f"Found {len(csv_files)} CSV files")
+        return csv_files
+
+    def process_derivatives_batch(self):
+        """Process derivative analysis with selective starting point - NO STEP 6"""
+        print("\n" + "="*60)
+        print("STEP 3: SMOOTHING, NORMALIZATION & DERIVATIVE PROCESSING") 
+        print("="*60)
+        
+        spectral_start_step = self.config.get('spectral_start_step', 1)
+        
+        # Handle step 1: Raw Data Processing → runs through all levels (1→2→3→4→5)
+        if spectral_start_step == 1:
+            print("🔄 Complete processing: Raw → Smoothed → Normalized → 1st Der → 2nd Der")
+            
+            # Start from extracted CSV files
+            csv_files = self.collect_csv_files(self.BASE_DIRS['extracted'])
+            
+            if not csv_files:
+                print(f"⚠️ No extracted CSV files found for processing!")
+                return False
+
+            print(f"Found {len(csv_files)} extracted CSV files")
+            
+            try:
+                processed_count = 0
+                
+                # Initialize data containers
+                main_data_df = []
+                main_data_df2 = []
+                main_data_df3 = []
+                main_data_df4 = []
+
+                # Step 1: Raw Data Processing
+                print("\n📊 Processing raw data...")
+                main_data_df, compiled_raw_mean = self.process_raw_data(csv_files)
+                if not main_data_df:
+                    print("⚠️ No data processed successfully!")
+                    return False
+                print(f"✅ Processed {len(main_data_df)} raw datasets")
+
+                # Step 2: Smoothing
+                print("\n📊 Processing smoothed data...")
+                for i, df in enumerate(main_data_df):
+                    if i < len(csv_files):
+                        original_file = csv_files[i]
+                        file_stem = original_file.stem if original_file.stem else original_file.name.replace('.csv', '')
+                        file_name = file_stem.replace('_reduced', '_raw')  # Change from _reduced to _raw
+                        file_name = self.clean_file_name(file_name)
+                    else:
+                        file_name = f'unknown_raw_{i}'
+                    
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_raw', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_smoothed(df, file_name, genus_species_dir)
+                    if result is not None:
+                        main_data_df2.append(result)
+
+                print(f"✅ Processed {len(main_data_df2)} smoothed datasets")
+
+                # Step 3: Normalization
+                print("\n📊 Processing normalized data...")
+                for i, df in enumerate(main_data_df2):
+                    if i < len(csv_files):
+                        original_file = csv_files[i]
+                        file_stem = original_file.stem if original_file.stem else original_file.name.replace('.csv', '')
+                        file_name = file_stem.replace('_reduced', '_smoothed')  # Change from _reduced to _smoothed
+                        file_name = self.clean_file_name(file_name)
+                    else:
+                        file_name = f'unknown_smoothed_{i}'
+                    
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_smoothed', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_normalized(df, file_name, genus_species_dir)
+                    if result is not None:
+                        main_data_df3.append(result)
+                
+                print(f"✅ Processed {len(main_data_df3)} normalized datasets")
+
+                # Step 4: First Derivative
+                print("\n📊 Processing first derivative data...")
+                for i, df in enumerate(main_data_df3):
+                    if i < len(csv_files):
+                        original_file = csv_files[i]
+                        file_stem = original_file.stem if original_file.stem else original_file.name.replace('.csv', '')
+                        file_name = file_stem.replace('_reduced', '_normalized')  # Change from _reduced to _normalized
+                        file_name = self.clean_file_name(file_name)
+                    else:
+                        file_name = f'unknown_normalized_{i}'
+                    
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_normalized', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_der1(df, file_name, genus_species_dir)
+                    if result is not None:
+                        main_data_df4.append(result)
+                
+                print(f"✅ Processed {len(main_data_df4)} first derivative datasets")
+
+                # Step 5: Second Derivative
+                print("\n📊 Processing second derivative data...")
+                for i, df in enumerate(main_data_df4):
+                    if i < len(csv_files):
+                        original_file = csv_files[i]
+                        file_stem = original_file.stem if original_file.stem else original_file.name.replace('.csv', '')
+                        file_name = file_stem.replace('_reduced', '_der1')  # Change from _reduced to _der1
+                        file_name = self.clean_file_name(file_name)
+                    else:
+                        file_name = f'unknown_der1_{i}'
+                    
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_der1', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_der2(df, file_name, genus_species_dir)
+                    if result is not None:
+                        processed_count += 1
+
+                print("✅ Processed second derivative datasets")
+                print(f"🎉 Complete processing finished! Processed {processed_count} files through all levels.")
+                return True
+                
+            except Exception as e:
+                print(f"❌ Error in complete processing: {e}")
+                import traceback
+                traceback.print_exc()
+                return False
+        
+        # Handle step 2: Smoothing → runs through remaining levels (2→3→4→5)
+        elif spectral_start_step == 2:
+            print("🔄 Processing from Smoothing: Smoothed → Normalized → 1st Der → 2nd Der")
+            csv_files = list(self.BASE_DIRS['processed'].rglob("*_raw.csv"))
+            
+            if not csv_files:
+                print(f"⚠️ No raw processed files found for smoothing!")
+                return False
+
+            print(f"Found {len(csv_files)} raw processed files")
+            
+            try:
+                # Process smoothing and continue through all remaining levels
+                main_data_df2 = []
+                main_data_df3 = []
+                main_data_df4 = []
+                processed_count = 0
+                
+                # Step 2: Smoothing
+                print("\n📊 Processing smoothed data...")
+                for csv_file in csv_files:
+                    df = pd.read_csv(csv_file)
+                    file_name = csv_file.stem  # Keep "_raw" tag
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_raw', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_smoothed(df, file_name, genus_species_dir)
+                    if result is not None:
+                        main_data_df2.append(result)
+                        # Store file info for next steps
+                        setattr(result, '_file_info', {'name': file_name, 'dir': genus_species_dir})
+
+                print(f"✅ Processed {len(main_data_df2)} smoothed datasets")
+
+                # Step 3: Normalization
+                print("\n📊 Processing normalized data...")
+                for df in main_data_df2:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        smoothed_name = file_info['name'].replace('_raw', '_smoothed')
+                        result = self.process_dataframe_normalized(df, smoothed_name, file_info['dir'])
+                        if result is not None:
+                            main_data_df3.append(result)
+                            setattr(result, '_file_info', {'name': smoothed_name, 'dir': file_info['dir']})
+                
+                print(f"✅ Processed {len(main_data_df3)} normalized datasets")
+
+                # Step 4: First Derivative
+                print("\n📊 Processing first derivative data...")
+                for df in main_data_df3:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        normalized_name = file_info['name'].replace('_smoothed', '_normalized')
+                        result = self.process_dataframe_der1(df, normalized_name, file_info['dir'])
+                        if result is not None:
+                            main_data_df4.append(result)
+                            setattr(result, '_file_info', {'name': normalized_name, 'dir': file_info['dir']})
+                
+                print(f"✅ Processed {len(main_data_df4)} first derivative datasets")
+
+                # Step 5: Second Derivative
+                print("\n📊 Processing second derivative data...")
+                for df in main_data_df4:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        der1_name = file_info['name'].replace('_normalized', '_der1')
+                        result = self.process_dataframe_der2(df, der1_name, file_info['dir'])
+                        if result is not None:
+                            processed_count += 1
+
+                print(f"🎉 Processing from step 2 finished! Processed {processed_count} files through remaining levels.")
+                return processed_count > 0
+                
+            except Exception as e:
+                print(f"❌ Error in processing from step 2: {e}")
+                return False
+        
+        # Handle step 3: Normalization → runs through remaining levels (3→4→5)
+        elif spectral_start_step == 3:
+            print("🔄 Processing from Normalization: Normalized → 1st Der → 2nd Der")
+            csv_files = list(self.BASE_DIRS['processed'].rglob("*_smoothed.csv"))
+            
+            if not csv_files:
+                print(f"⚠️ No smoothed files found for normalization!")
+                return False
+
+            print(f"Found {len(csv_files)} smoothed files")
+            
+            try:
+                main_data_df3 = []
+                main_data_df4 = []
+                processed_count = 0
+                
+                # Step 3: Normalization
+                print("\n📊 Processing normalized data...")
+                for csv_file in csv_files:
+                    df = pd.read_csv(csv_file)
+                    file_name = csv_file.stem  # Keep "_smoothed" tag
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_smoothed', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_normalized(df, file_name, genus_species_dir)
+                    if result is not None:
+                        main_data_df3.append(result)
+                        setattr(result, '_file_info', {'name': file_name, 'dir': genus_species_dir})
+
+                print(f"✅ Processed {len(main_data_df3)} normalized datasets")
+
+                # Step 4: First Derivative
+                print("\n📊 Processing first derivative data...")
+                for df in main_data_df3:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        normalized_name = file_info['name'].replace('_smoothed', '_normalized')
+                        result = self.process_dataframe_der1(df, normalized_name, file_info['dir'])
+                        if result is not None:
+                            main_data_df4.append(result)
+                            setattr(result, '_file_info', {'name': normalized_name, 'dir': file_info['dir']})
+                
+                print(f"✅ Processed {len(main_data_df4)} first derivative datasets")
+
+                # Step 5: Second Derivative
+                print("\n📊 Processing second derivative data...")
+                for df in main_data_df4:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        der1_name = file_info['name'].replace('_normalized', '_der1')
+                        result = self.process_dataframe_der2(df, der1_name, file_info['dir'])
+                        if result is not None:
+                            processed_count += 1
+
+                print(f"🎉 Processing from step 3 finished! Processed {processed_count} files through remaining levels.")
+                return processed_count > 0
+                
+            except Exception as e:
+                print(f"❌ Error in processing from step 3: {e}")
+                return False
+        
+        # Handle step 4: 1st Derivative → runs through remaining levels (4→5)
+        elif spectral_start_step == 4:
+            print("🔄 Processing from 1st Derivative: 1st Der → 2nd Der")
+            csv_files = list(self.BASE_DIRS['processed'].rglob("*_normalized.csv"))
+            
+            if not csv_files:
+                print(f"⚠️ No normalized files found for 1st derivative!")
+                return False
+
+            print(f"Found {len(csv_files)} normalized files")
+            
+            try:
+                main_data_df4 = []
+                processed_count = 0
+                
+                # Step 4: First Derivative
+                print("\n📊 Processing first derivative data...")
+                for csv_file in csv_files:
+                    df = pd.read_csv(csv_file)
+                    file_name = csv_file.stem  # Keep "_normalized" tag
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_normalized', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_der1(df, file_name, genus_species_dir)
+                    if result is not None:
+                        main_data_df4.append(result)
+                        setattr(result, '_file_info', {'name': file_name, 'dir': genus_species_dir})
+
+                print(f"✅ Processed {len(main_data_df4)} first derivative datasets")
+
+                # Step 5: Second Derivative
+                print("\n📊 Processing second derivative data...")
+                for df in main_data_df4:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        der1_name = file_info['name'].replace('_normalized', '_der1')
+                        result = self.process_dataframe_der2(df, der1_name, file_info['dir'])
+                        if result is not None:
+                            processed_count += 1
+
+                print(f"🎉 Processing from step 4 finished! Processed {processed_count} files through remaining levels.")
+                return processed_count > 0
+                
+            except Exception as e:
+                print(f"❌ Error in processing from step 4: {e}")
+                return False
+        
+        # Handle step 5: 2nd Derivative only
+        elif spectral_start_step == 5:
+            print("🔄 Processing 2nd Derivative only")
+            csv_files = list(self.BASE_DIRS['processed'].rglob("*_der1.csv"))
+            
+            if not csv_files:
+                print(f"⚠️ No 1st derivative files found for 2nd derivative!")
+                return False
+
+            print(f"Found {len(csv_files)} 1st derivative files")
+            
+            try:
+                processed_count = 0
+                
+                # Step 5: Second Derivative only
+                print("\n📊 Processing second derivative data...")
+                for csv_file in csv_files:
+                    df = pd.read_csv(csv_file)
+                    file_name = csv_file.stem  # Keep "_der1" tag
+                    genus_species = self.parse_filename_for_directory(file_name.replace('_der1', ''))
+                    genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                    genus_species_dir.mkdir(parents=True, exist_ok=True)
+                    
+                    result = self.process_dataframe_der2(df, file_name, genus_species_dir)
+                    if result is not None:
+                        processed_count += 1
+
+                print(f"✅ Processed {processed_count} 2nd derivative datasets")
+                return processed_count > 0
+                
+            except Exception as e:
+                print(f"❌ Error in 2nd derivative processing: {e}")
+                return False
+        
+        else:
+            print(f"⚠️ Step {spectral_start_step} processing not implemented")
+            return False
+
+    def process_roi_derivatives_batch(self):
+        """Process ROI mean spectra through full spectral pipeline"""
+        print("Processing ROI mean spectra...")
+        
+        # Collect ROI CSV files from ROI-specific directory
+        csv_files = self.collect_csv_files(self.BASE_DIRS['roi_extracted'])
+        
+        if not csv_files:
+            print(f"⚠️ No ROI CSV files found for processing!")
+            return False
+
+        print(f"Found {len(csv_files)} ROI CSV files")
+        
+        try:
+            # Temporarily swap directories to use ROI-specific paths
+            original_processed = self.BASE_DIRS['processed']
+            self.BASE_DIRS['processed'] = self.BASE_DIRS['roi_processed']
+            
+            # Use the same processing logic as regular pipeline
+            roi_data_df_list, _ = self.process_raw_data(csv_files)
+            
+            if roi_data_df_list and len(roi_data_df_list) > 0:
+                # Add file info to each dataframe for processing
+                for i, df in enumerate(roi_data_df_list):
+                    if i < len(csv_files):
+                        csv_file = csv_files[i]
+                        file_stem = csv_file.stem.replace('_reduced', '').replace('_spectral', '')
+                        file_name = file_stem + '_raw'
+                        genus_species = self.parse_filename_for_directory(file_stem)
+                        genus_species_dir = self.BASE_DIRS['processed'] / genus_species
+                        setattr(df, '_file_info', {'name': file_name, 'dir': genus_species_dir})
+                
+                # Process through all levels: smoothing → normalization → derivatives
+                roi_smoothed_list = []
+                roi_normalized_list = []
+                roi_first_derivative_list = []
+                roi_second_derivative_list = []
+                
+                print(f"\n📊 Processing smoothed data...")
+                # Process each ROI through the full pipeline
+                for df in roi_data_df_list:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        # Extract ROI number from filename (e.g., "NOSTOC_SP_PCC7120_50%_1_ROI_3_spectral_raw")
+                        roi_match = file_info['name']
+                        roi_number = None
+                        if '_ROI_' in roi_match:
+                            roi_part = roi_match.split('_ROI_')[1].split('_')[0]
+                            try:
+                                roi_number = int(roi_part)
+                            except:
+                                roi_number = None
+                        
+                        # Add ROI_Number column to DataFrame
+                        if roi_number is not None:
+                            df['ROI_Number'] = roi_number
+                        
+                        # Step 2: Smoothing
+                        smoothed_name = file_info['name'].replace('_raw', '_smoothed')
+                        smoothed_result = self.process_dataframe_smoothed(df, smoothed_name, file_info['dir'])
+                        if smoothed_result is not None:
+                            if roi_number is not None:
+                                smoothed_result['ROI_Number'] = roi_number
+                            setattr(smoothed_result, '_file_info', {'name': smoothed_name, 'dir': file_info['dir']})
+                            roi_smoothed_list.append(smoothed_result)
+                
+                # Step 3: Normalization
+                for df in roi_smoothed_list:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        normalized_name = file_info['name'].replace('_smoothed', '_normalized')
+                        normalized_result = self.process_dataframe_normalized(df, normalized_name, file_info['dir'])
+                        if normalized_result is not None:
+                            # Preserve ROI_Number if it exists
+                            if 'ROI_Number' in df.columns:
+                                normalized_result['ROI_Number'] = df['ROI_Number'].iloc[0]
+                            setattr(normalized_result, '_file_info', {'name': normalized_name, 'dir': file_info['dir']})
+                            roi_normalized_list.append(normalized_result)
+                
+                # Step 4: First Derivative
+                for df in roi_normalized_list:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        first_derivative_name = file_info['name'].replace('_normalized', '_der1')
+                        first_derivative_result = self.process_dataframe_der1(df, first_derivative_name, file_info['dir'])
+                        if first_derivative_result is not None:
+                            # Preserve ROI_Number if it exists
+                            if 'ROI_Number' in df.columns:
+                                first_derivative_result['ROI_Number'] = df['ROI_Number'].iloc[0]
+                            setattr(first_derivative_result, '_file_info', {'name': first_derivative_name, 'dir': file_info['dir']})
+                            roi_first_derivative_list.append(first_derivative_result)
+                
+                # Step 5: Second Derivative
+                for df in roi_first_derivative_list:
+                    file_info = getattr(df, '_file_info', None)
+                    if file_info:
+                        second_derivative_name = file_info['name'].replace('_der1', '_der2')
+                        second_derivative_result = self.process_dataframe_der2(df, second_derivative_name, file_info['dir'])
+                        if second_derivative_result is not None:
+                            # Preserve ROI_Number if it exists
+                            if 'ROI_Number' in df.columns:
+                                second_derivative_result['ROI_Number'] = df['ROI_Number'].iloc[0]
+                            setattr(second_derivative_result, '_file_info', {'name': second_derivative_name, 'dir': file_info['dir']})
+                            roi_second_derivative_list.append(second_derivative_result)
+                
+                print(f"✅ Processed {len(csv_files)} ROI files through full spectral pipeline")
+                return True
+            else:
+                print("❌ Failed to process ROI raw data")
+                return False
+                
+        except Exception as e:
+            print(f"❌ Error in ROI processing: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+        finally:
+            # Restore original processed directory
+            self.BASE_DIRS['processed'] = original_processed
+
+    def combine_summaries(self):
+        """Combine summary files by analysis type - SAVE AS CSV FILES"""
+        print("\n" + "="*60)
+        print("STEP 4: SUMMARY GENERATION")
+        print("="*60)
+        
+        # Find all summary files in genus-species folders
+        summary_files = []
+        for file in self.BASE_DIRS['processed'].rglob("*_summary.xlsx"):
+            summary_files.append(file)
+        
+        print(f"Found {len(summary_files)} summary files")
+        
+        if len(summary_files) == 0:
+            print("No summary files found!")
+            return False
+        
+        # Dictionary to store data by analysis type and statistic
+        analysis_types = ['raw', 'smoothed', 'normalized', 'der1', 'der2']
+        statistics = ['Mean', 'Std', 'Min', 'Max']  # All possible statistics
+        
+        # Initialize data structure for each analysis type and statistic
+        combined_data = {}
+        for analysis_type in analysis_types:
+            combined_data[analysis_type] = {}
+            for stat in statistics:
+                combined_data[analysis_type][stat] = []
+        
+        # Read all files and organize by analysis type and statistic
+        for summary_file in summary_files:
+            try:
+                # Extract analysis type from filename
+                file_name = summary_file.stem.lower()
+                analysis_type = None
+                
+                # Determine analysis type from filename
+                if '_raw_summary' in file_name:
+                    analysis_type = 'raw'
+                elif '_smoothed_summary' in file_name:
+                    analysis_type = 'smoothed'
+                elif '_normalized_summary' in file_name:
+                    analysis_type = 'normalized'
+                elif '_der1_summary' in file_name:
+                    analysis_type = 'der1'
+                elif '_der2_summary' in file_name:
+                    analysis_type = 'der2'
+                
+                if analysis_type and analysis_type in combined_data:
+                    # Read all available sheets from the Excel file
+                    try:
+                        excel_file = pd.ExcelFile(summary_file)
+                        available_sheets = excel_file.sheet_names
+                        
+                        for stat in statistics:
+                            if stat in available_sheets:
+                                df = pd.read_excel(summary_file, sheet_name=stat)
+                                
+                                # Add source information
+                                df['Source_File'] = summary_file.stem.replace('_summary', '')
+                                df['Source_Folder'] = summary_file.parent.name
+                                
+                                combined_data[analysis_type][stat].append(df)
+                                
+                        print(f"Added {analysis_type} data from: {summary_file.name} ({len(available_sheets)} sheets)")
+                        
+                    except Exception as e:
+                        print(f"Error reading {summary_file}: {e}")
+                        
+            except Exception as e:
+                print(f"Error processing {summary_file}: {e}")
+        
+        # Create separate output files for each analysis type and statistic
+        self.BASE_DIRS['summaries'].mkdir(parents=True, exist_ok=True)
+        
+        created_files = 0
+        for analysis_type in analysis_types:
+            for stat in statistics:
+                if combined_data[analysis_type][stat]:  # Check if this combination has data
+                    # Combine all dataframes for this analysis type and statistic
+                    combined_df = pd.concat(combined_data[analysis_type][stat], ignore_index=True)
+                    
+                    # Reorder columns to put metadata first
+                    metadata_cols = ['Processing_Level', 'Genus', 'Species', 'Strain_ID', 
+                                        'Class', 'Habitat', 'Date', 'Replicate', 'Concentration', 'ROI_Number']
+                    
+                    # Get wavelength columns (everything else except metadata)
+                    wavelength_cols = [col for col in combined_df.columns 
+                                    if col not in metadata_cols and col.endswith('nm')]
+                    
+                    # Reorder dataframe - only include columns that actually exist
+                    final_column_order = []
+                    for col in metadata_cols:
+                        if col in combined_df.columns:
+                            final_column_order.append(col)
+                    final_column_order.extend(sorted(wavelength_cols))
+                    
+                    combined_df = combined_df[final_column_order]
+                    
+                    # Create output filename - SAVE AS CSV
+                    output_path = self.BASE_DIRS['summaries'] / f"Combined_{analysis_type.capitalize()}_{stat}_Summary.csv"
+                    
+                    # Save to CSV instead of Excel
+                    combined_df.to_csv(output_path, index=False)
+                    
+                    print(f"✓ {analysis_type.capitalize()} {stat} summary saved: {output_path}")
+                    print(f"   - Contains {len(combined_df)} rows from {len(combined_data[analysis_type][stat])} files")
+                    print(f"   - Wavelength columns: {len(wavelength_cols)}")
+                    created_files += 1
+        
+        if created_files > 0:
+            print(f"✓ All analysis-specific summaries created successfully! ({created_files} CSV files)")
+            return True
+        else:
+            print("❌ No summary files were created - check data structure")
+            return False
+
+    def run_pipeline(self):
+        """Execute the camera-specific pipeline from the manually selected starting point"""
+        
+        if not self.camera_type:
+            self.select_camera()
+        
+        print("\n" + "="*80)
+        print(f"CAMERA-SPECIFIC HYPERSPEC PIPELINE - {self.camera_type.upper()}")
+        print("="*80)
+        
+        # Configure menu and run
+        if self.interactive_menu_by_stage():
+            # Show ROI feature demonstration if research mode is enabled
+            if self.config.get('research_mode', False) and self.config.get('enable_roi_splitting', False):
+                print("\n" + "="*60)
+                print("[RESEARCH] RESEARCH MODE: ROI FEATURE ACTIVE")
+                print("="*60)
+                print("ROI (Region of Interest) processing workflow:")
+                print(f"  📍 Step 1: Create {self.config.get('num_rois', 10)} spatial regions (K-means clustering)")
+                print("  🖼️  Step 1: Generate true color ROI boundary visualization")
+                print("  📊 Step 2: Extract individual CSV files for each ROI")
+                print("  📈 Step 3: Process each ROI through full spectral pipeline")
+                print("  💾 Step 4: Include each ROI as separate sample in summaries")
+                print()
+                print("Key differences from standard processing:")
+                print("  • Each ROI becomes an independent 'sample' in the database")
+                print("  • ROI_Number column added to all summary files")
+                print("  • Original sample generates N separate data entries")
+                print("  • Full spectral processing (smoothing → normalization → derivatives)")
+                print()
+                print("Files created per sample:")
+                print("  Step 1: [sample]_ROI_analysis.png, [sample]_ROI_mask.png")
+                print("  Step 2: [sample]_ROI_[N]_spectral.csv (N = 1 to num_rois)")
+                print("  Step 3: [sample]_ROI_[N]_[level]_summary.xlsx for each processing level")
+                print("  Step 4: Combined summaries with ROI_Number column")
+            
+            # Execute pipeline with camera-specific logic
+            print(f"\n🚀 Starting pipeline execution from Step {self.start_step}...")
+            
+            success = True
+            
+            # Step 1: Spatial/Spectral Reduction (ACTUALLY IMPLEMENT IT)
+            if self.start_step <= 1:
+                print("\n" + "="*60)
+                print("STEP 1: SPATIAL/SPECTRAL REDUCTION")
+                print("="*60)
+                
+                input_dir = self.config.get('input_dir')
+                if not input_dir:
+                    print("❌ No input directory specified!")
+                    return False
+                
+                print(f"Processing hyperspectral files from: {input_dir}")
+                
+                # Look for .hdr files (including .bil.hdr files)
+                hdr_files = list(Path(input_dir).rglob("*.hdr"))
+                
+                if len(hdr_files) == 0:
+                    print(f"❌ No .hdr files found in: {input_dir}")
+                    return False
+                
+                print(f"Found {len(hdr_files)} .hdr files to process")
+                
+                # ACTUALLY PROCESS EACH .hdr FILE
+                processed_count = 0
+                for hdr_file in hdr_files:
+                    try:
+                        print(f"\n🔄 Processing: {hdr_file.name}")
+                        
+                        # Load using the .hdr file (spectral library will find the .bil automatically)
+                        img = spectral.open_image(str(hdr_file))
+                        data = img.load()
+                        metadata = img.metadata
+                        
+                        print(f"   Loaded: {data.shape} - {data.dtype}")
+                        
+                        # Create output path in reduced directory WITH GENUS-SPECIES STRUCTURE
+                        # Remove .bil.hdr or .hdr from the filename
+                        output_name = hdr_file.stem
+                        if output_name.endswith('.bil'):  # For .bil.hdr files
+                            output_name = output_name[:-4]  # Remove .bil part
+                        
+                        # Parse genus/species for directory structure BEFORE adding _reduced
+                        genus_species = self.parse_filename_for_directory(output_name)
+                        genus_species_dir = self.BASE_DIRS['reduced'] / genus_species
+                        genus_species_dir.mkdir(parents=True, exist_ok=True)
+                        
+                        # Add _reduced suffix AFTER parsing genus_species
+                        output_name = output_name + "_reduced"
+                        
+                        # Create full output path with genus-species directory structure
+                        output_path = str(genus_species_dir / output_name)
+                        
+                        # Apply spatial reduction using your configuration
+                        success = self.spatial_reduction(data, metadata, output_path)
+                        
+                        if success:
+                            processed_count += 1
+                            print(f"   ✅ Reduced: {genus_species}/{output_name}")
+                        else:
+                            print(f"   ❌ Failed: {output_name}")
+                            
+                    except Exception as e:
+                        print(f"   ❌ Error processing {hdr_file.name}: {e}")
+                        import traceback
+                        traceback.print_exc()
+                        continue
+                                
+                print(f"\n✅ Step 1 completed: {processed_count}/{len(hdr_files)} files processed")
+                
+                if processed_count == 0:
+                    print("❌ No files were successfully processed!")
+                    return False
+                    
+            # Step 2: Pixel Extraction (ACTUALLY IMPLEMENT IT)
+            if self.start_step <= 2 and success:
+                print("\n" + "="*60)
+                print("STEP 2: PIXEL EXTRACTION")
+                print("="*60)
+                
+                # Find reduced .bil files (either from Step 1 or existing)
+                if self.start_step <= 1:
+                    # Use files we just created in Step 1
+                    reduced_files = list(self.BASE_DIRS['reduced'].rglob("*.bil"))
+                else:
+                    # Look for existing reduced files
+                    input_dir = self.config.get('input_dir')
+                    if input_dir:
+                        reduced_files = list(Path(input_dir).rglob("*.bil"))
+                    else:
+                        reduced_files = list(self.BASE_DIRS['reduced'].rglob("*.bil"))
+                
+                if len(reduced_files) == 0:
+                    print("❌ No reduced .bil files found for extraction!")
+                    return False
+                
+                print(f"Found {len(reduced_files)} reduced files to extract")
+                
+                # ACTUALLY EXTRACT PIXELS FROM EACH .bil FILE
+                extracted_count = 0
+                for bil_file in reduced_files:
+                    try:
+                        print(f"\n🔄 Extracting: {bil_file.name}")
+                        
+                        # Check if ROI mode is enabled
+                        if self.config.get('research_mode', False) and self.config.get('enable_roi_splitting', False):
+                            # ROI-based extraction - creates separate CSV files for each ROI
+                            roi_files = self.extract_roi_pixels_to_csv(bil_file)
+                            
+                            if roi_files:
+                                extracted_count += len(roi_files)
+                                print(f"   ✅ ROI Extraction: {len(roi_files)} ROI CSV files created")
+                                for roi_file in roi_files:
+                                    print(f"      • {roi_file.name}")
+                            else:
+                                print(f"   ❌ Failed ROI extraction for: {bil_file.name}")
+                        
+                        else:
+                            # Standard extraction - single CSV file per sample
+                            result = self.extract_spectral_matrix(bil_file)
+                            
+                            if result and 'spectral_matrix' in result:
+                                # Create output path in extracted directory
+                                base_name = bil_file.stem  # This is "Sample_reduced"
+                                output_name = base_name    # Keep it as "Sample_reduced"
+                                
+                                # Parse genus/species for directory structure
+                                genus_species = self.parse_filename_for_directory(base_name.replace('_reduced', ''))
+                                output_dir = self.BASE_DIRS['extracted'] / genus_species
+                                output_dir.mkdir(parents=True, exist_ok=True)
+
+                                output_path = output_dir / f"{output_name}.csv"  # Creates "Sample_reduced.csv"
+                                
+                                # Save as CSV
+                                saved_file = self.save_spectral_data(result, output_path, format='csv')
+                                
+                                if saved_file:
+                                    extracted_count += 1
+                                    print(f"   ✅ Standard Extraction: {saved_file}")
+                                else:
+                                    print(f"   ❌ Failed to save: {output_name}")
+                            else:
+                                print(f"   ❌ Failed to extract: {bil_file.name}")
+                            
+                    except Exception as e:
+                        print(f"   ❌ Error extracting {bil_file.name}: {e}")
+                        continue
+                
+                print(f"\n✅ Step 2 completed: {extracted_count}/{len(reduced_files)} files extracted")
+                
+                if extracted_count == 0:
+                    print("❌ No files were successfully extracted!")
+                    return False
+            
+            # Step 3: Spectral Processing (use the NEWLY extracted CSV files)
+            if self.start_step <= 3 and success:
+                # Check if ROI mode is active
+                if self.config.get('research_mode', False) and self.config.get('enable_roi_splitting', False):
+                    print("\n============================================================")
+                    print("STEP 3: ROI SPECTRAL PROCESSING")
+                    print("============================================================")
+                    print("Processing ROI mean spectra through full pipeline:")
+                    print("  • Smoothing → Normalization → 1st Derivative → 2nd Derivative")
+                    success = self.process_roi_derivatives_batch()
+                else:
+                    success = self.process_derivatives_batch()
+                    
+                if success:
+                    print("\n✅ Step 3 completed successfully!")
+                else:
+                    print("\n❌ Step 3 failed!")
+                    return False
+            
+            # Step 4: Summary Generation
+            if self.start_step <= 4 and success:
+                # For ROI mode, temporarily switch to ROI directories
+                if self.config.get('research_mode', False) and self.config.get('enable_roi_splitting', False):
+                    original_processed = self.BASE_DIRS['processed']
+                    original_summaries = self.BASE_DIRS['summaries']
+                    self.BASE_DIRS['processed'] = self.BASE_DIRS['roi_processed']
+                    self.BASE_DIRS['summaries'] = self.BASE_DIRS['roi_summaries']
+                    
+                    summary_success = self.combine_summaries()
+                    
+                    # Restore original directories
+                    self.BASE_DIRS['processed'] = original_processed
+                    self.BASE_DIRS['summaries'] = original_summaries
+                else:
+                    summary_success = self.combine_summaries()
+                    
+                if summary_success:
+                    print("\n✅ Step 4 completed successfully!")
+                    return True
+                else:
+                    print("\n❌ Step 4 failed!")
+                    return False
+            
+            return success
+        else:
+            print("❌ Configuration cancelled")
+            return False
+
+def main():
+    print("[RESEARCH] Camera-Specific HyperSpec Processing Pipeline v2.0")
+    print("   [NEW] Research Mode with ROI (Region of Interest) splitting")
+    
+    pipeline = HyperSpecPipeline()
+    
+    # Auto-configure for performance
+    pipeline.config.update({
+        'force_reprocess': False,
+        'use_parallel': True,
+        'max_workers': 'auto',
+        'csv_chunksize': 15000,
+        'skip_figures': False
+    })
+    
+    success = pipeline.run_pipeline()
+    if success:
+        print("\n✅ Pipeline completed successfully!")
+    else:
+        print("\n❌ Pipeline failed!")
+
+if __name__ == "__main__":
+    main()
