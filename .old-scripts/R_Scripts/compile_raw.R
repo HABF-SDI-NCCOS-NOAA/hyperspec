@@ -21,9 +21,9 @@ genus_path <- ('Synechocystis/Synechocystis_sp_PCC6803')
 #File name assignment of the save file for each species - change only the Genus/Culture ID (i.e., Anabaena_UTEX1444_avgs.xlsx, Oscillatoria_UTEX390_avgs.xlsx)
 
 ##Set working directory/file paths for locations of XLSX files
-setwd(paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/smooth_norm"))
-file_path <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/smooth_norm")
-raw_path <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path)
+setwd(paste0("insert file path",genus_path,"/smooth_norm"))
+file_path <- paste0("insert file path",genus_path,"/smooth_norm")
+raw_path <- paste0("insert file path",genus_path)
 
 #concentration order
 concentration <- c("25%",
@@ -460,7 +460,7 @@ der2_data <- do.call("rbind",all_xlsx_der2)
 
 ####Save Data####
 
-xlsx_save <- paste0('file_path/Hyperspec/Data_Review/Compiled_Data/ALL_GENERA/')
+xlsx_save <- paste0('insert file path', 'ALL_GENERA/')
 
 xlsx_raw <- ('Raw_Data_Compiled.xlsx')
 xlsx_smooth <- ('Raw_Smooth_Compiled.xlsx')

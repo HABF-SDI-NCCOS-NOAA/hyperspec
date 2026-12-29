@@ -11,20 +11,20 @@
 genus_path <- ('Microcystis/Microcystis_aeruginosa_UTEX2385') #**CHANGE GENUS-SPECIES FILE PATH HERE**
 
 #ROI XLSX file path
-file_path <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/Extracted_ROIs_XLSX") 
+file_path <- paste0("insert file path",genus_path,"/Extracted_ROIs_XLSX") 
 
 #Set working directory/file paths for locations of XLSX files
 setwd(file_path)
 
 #File path for raw mean data
-file_path_raw <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/Extracted_ROIs_Raw_Mean") 
+file_path_raw <- paste0("insert file path",genus_path,"/Extracted_ROIs_Raw_Mean") 
 
 #Save file path for averaged data
-data_save <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/")
+data_save <- paste0("insert file path",genus_path,"/")
 
 
 #Create new file folder for raw mean and smoothed data calculations
-raw_file_path <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/")
+raw_file_path <- paste0("insert file path",genus_path,"/")
 
 Index1<-paste0("/Extracted_ROIs_Raw_Mean")
 newpath1<-file.path(raw_file_path,Index1,"/")

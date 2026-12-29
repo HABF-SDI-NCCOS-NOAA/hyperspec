@@ -15,7 +15,7 @@ library(tm)
 #_________________________________________________________________________________________________________________#
 ####Generate main average database for all species####
 
-file_path <- ('file_path/Hyperspec/Data_Review/Metrics_Data')
+file_path <- ('insert file path')
 
 species_names <- c("Anabaena",
                    "Anathece",
@@ -280,7 +280,7 @@ concentration_data$curve_area_SD <- (format(round(as.numeric(concentration_data$
 concentration_data$curve_area_SD <- as.numeric(concentration_data$curve_area_SD)
 
 
-file_path <- ('file_path/Hyperspec/Data_Review/Metrics_Data')
+file_path <- ('insert file path')
 Index <- paste0("Results")
 newpath <- file.path(file_path,Index,"/")
 if(!dir.exists(newpath)){
@@ -537,7 +537,7 @@ genus_data$curve_area <- as.numeric(genus_data$curve_area)
 genus_data$curve_area_SD <- (format(round(as.numeric(genus_data$curve_area_SD),5), scientific = FALSE))
 genus_data$curve_area_SD <- as.numeric(genus_data$curve_area_SD)
 
-file_path <- ('file_path/Hyperspec/Data_Review/Metrics_Data')
+file_path <- ('insert file path')
 Index <- paste0("Results")
 newpath <- file.path(file_path,Index,"/")
 if(!dir.exists(newpath)){
@@ -807,7 +807,7 @@ species_data$curve_area <- as.numeric(species_data$curve_area)
 species_data$curve_area_SD <- (format(round(as.numeric(species_data$curve_area_SD),5), scientific = FALSE))
 species_data$curve_area_SD <- as.numeric(species_data$curve_area_SD)
 
-file_path <- ('file_path/Hyperspec/Data_Review/Metrics_Data')
+file_path <- ('insert file path')
 Index <- paste0("Results")
 newpath <- file.path(file_path,Index,"/")
 if(!dir.exists(newpath)){
@@ -819,7 +819,7 @@ write.xlsx(species_data, file=paste0(newpath, xlsx_save))
 
 ####Ratio metrics####
 
-file_path <- ('file_path/Hyperspec/Data_Review/Metrics_Data')
+file_path <- ('insert file path')
 
 files <- list.files(file_path, full.names = T)
 
@@ -1052,7 +1052,7 @@ concentration_list2 <- list(concentration_averages)
 names(concentration_list2) <- 'Averaged_Data'
 concentration_data <- append(concentration_data,concentration_list2)
 
-file_path <- ('file_path/Hyperspec/Data_Review/Metrics_Data')
+file_path <- ('insert file path')
 Index <- paste0("Results")
 newpath <- file.path(file_path,Index,"/")
 if(!dir.exists(newpath)){

@@ -23,7 +23,7 @@ xlsx_file_av <- ('Synechocystis_PCC6803.xlsx')
 #**ITEMS TO CHANGE**
 
 #Save file path for calculated averages of the 2nd derivative
-xlsx_save_species <- paste0('file_path/Hyperspec/Data_Review/Compiled_Data/',species)
+xlsx_save_species <- paste0('insert file path',species)
 #Create new folder - 2nd_Deriv_Avgs
 Index <- paste0("2nd_Deriv_Avgs")
 xlsx_save_species <- file.path(xlsx_save_species,Index,"/")
@@ -32,8 +32,8 @@ if(!dir.exists(xlsx_save_species)){
 }
 
 ##Set working directory/file paths for locations of XLSX files
-setwd(paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/smooth_norm"))
-file_path <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/smooth_norm")
+setwd(paste0("insert file path",genus_path,"/smooth_norm"))
+file_path <- paste0("insert file path",genus_path,"/smooth_norm")
 #Smoothed-normalized XLSX file path - only change genus and species part of file path
 
 #Upload 2nd derivative file
@@ -115,7 +115,7 @@ avg_data <- cbind(avg_data,deriv_av_total) #Combine the data calculated from the
 avg_data <- cbind(subset_ID$wavelength,avg_data) #Combine the wavelengths from a previous dataset to the new dataframe from the previous line
 colnames(avg_data)[1] <- 'wavelength' #Rename the first column in the dataframe
 
-xlsx_save <- ('file_path/Hyperspec/Data_Review/Compiled_Data/ALL_GENERA/1st_Deriv_Avgs/') #Data save path for 2nd derivative averages
+xlsx_save <- ('insert file path') #Data save path for 2nd derivative averages
 
 write.xlsx(avg_data, file=paste0(xlsx_save,xlsx_file_av)) #This data is saved to an ALL GENERA folder
 write.xlsx(avg_data, file=paste0(xlsx_save_species,xlsx_file_av)) #This data is saved to the particular species-based folder
@@ -165,7 +165,7 @@ for(f in 1:length(genera_data)){ #This for-loop takes each 2nd derivative averag
 
 average_genera_main <- do.call("rbind",average_genera) #Combine all data within the list into a new data frame
 
-xlsx_save <- ('file_path/Hyperspec/Data_Review/Compiled_Data/ALL_GENERA/') #Save file path for the data frame from line 152
+xlsx_save <- ('insert file path') #Save file path for the data frame from line 152
 xlsx_file_av <- ('hyperspec_genera_2nd_avgs.xlsx') #File name for the data frame from line 152
 
 write.xlsx(average_genera_main, file=paste0(xlsx_save,xlsx_file_av)) #Write the data frame to the save file path (line 154)
@@ -178,7 +178,7 @@ gc() #Reset local memory
 
 species <- ('Synechocystis') #**CHANGE ITEMS HERE**
 
-file_path <- paste0("file_path/Hyperspec/Data_Review/Compiled_Data/",species,"/2nd_Deriv_Avgs") #File path of 2nd derivative averages for each species under a particular
+file_path <- paste0("insert file path",species,"/2nd_Deriv_Avgs") #File path of 2nd derivative averages for each species under a particular
 #genus - MUST CHANGE GENUS FOLDER NAME
 
 #Upload 2nd derivative file
@@ -347,7 +347,7 @@ for(h in 1:length(ID_peaks_rep)){ #This for-loop combines all replicate data fro
 
 ID_peaks_rep2 <- do.call('rbind',ID_peaks_rep1) #Combine all data stored in the 'ID_peaks_rep1' list
 
-xlsx_save <- paste0('file_path/Hyperspec/Data_Review/Compiled_Data/',species,'/') #File save path
+xlsx_save <- paste0('insert file path',species,'/') #File save path
 xlsx_file_av <- paste0(species,'_peaks_avg.xlsx') #XLSX file name for average peak metric data
 xlsx_file_rep <- paste0(species,'_peaks_rep.xlsx') #XLSX file name for peak metric data for each replicate
 
@@ -365,10 +365,10 @@ genus_path <- ('Synechocystis/Synechocystis_sp_PCC6803')
 species <- ('Synechocystis')
 
 #Set file paths for locations of XLSX files
-setwd("file_path/Hyperspec") #Set working directory
-file_path <- paste0("file_path/Hyperspec/Data_Review/Compiled_Data/",species) #File path where the new folder will be created and data will be stored
+setwd("insert file path") #Set working directory
+file_path <- paste0("insert file path",species) #File path where the new folder will be created and data will be stored
 
-data_path <- paste0("file_path/Hyperspec/Data_Review/Formatted_Data/",genus_path,"/smooth_norm") #File path where the smoothed-normalized data is located
+data_path <- paste0("insert file path",genus_path,"/smooth_norm") #File path where the smoothed-normalized data is located
 
 #Upload 2nd derivative files
 section_files <- list.files(file_path, full.names = T)
@@ -507,7 +507,7 @@ if(!dir.exists(newpath)){
   dir.create(newpath)
 }
 
-file_path2 <- paste0("file_path/Hyperspec/Data_Review/Compiled_Data/ALL_GENERA") #File path where the new folder will be created and data will be stored
+file_path2 <- paste0("insert file path", "ALL_GENERA") #File path where the new folder will be created and data will be stored
 Index2 <- paste0("Peak_Data")
 newpath2 <- file.path(file_path2,Index2,"/")
 if(!dir.exists(newpath2)){
@@ -522,10 +522,10 @@ write.xlsx(peak_data, file=paste0(newpath2, xlsx_save)) #Save XLSX file
 ####05 - Combine all peak datasets####
 
 #Set working directory
-setwd("file_path/Hyperspec") 
+setwd("insert file path") 
 
 #File path containing individual folders of each genus, which contain the peak data that was calculated in the previous chunk of code
-file_path <- ("file_path/Hyperspec/Data_Review/Compiled_Data")
+file_path <- ("insert file path")
 
 #This variable contains the name of all folders stored within the 'file_path' (line 478)
 species <- c("Anabaena",
@@ -563,7 +563,7 @@ for(r in 1:length(species)){ #This for-loop takes each genus from the 'species' 
 all_peak_data <- do.call('rbind',peak_data_main) #Combine all data from the 'peak_data_main' list
 
 #Save combined peak data to new XLSX file
-file_path <- ("file_path/Hyperspec/Data_Review/Compiled_Data/ALL_GENERA")
+file_path <- ("insert file path")
 
 xlsx_save <- paste0("/ALL_GENERA_Peak_Data.xlsx") #Assign XLSX file name
 write.xlsx(all_peak_data, file=paste0(file_path, xlsx_save)) #Save XLSX file

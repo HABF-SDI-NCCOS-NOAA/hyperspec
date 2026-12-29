@@ -4,7 +4,7 @@
 #library(openxlsx)
 #library(xlsx)
 
-xlsx_save <- ("file_path/Hyperspec/Data_Review/Formatted_Data/Microcystis/Microcystis_aeruginosa_UTEX2385")
+xlsx_save <- ("insert file path")
 Index1<-paste0("/Extracted_ROIs_XLSX")
 xlsxpath<-file.path(xlsx_save,Index1)
 if(!dir.exists(xlsxpath)){
